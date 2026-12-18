@@ -43,6 +43,36 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
+## Push to talk (`--voice`)
+
+```
+freefall-windows --voice [--mode dry-run|background|guide] [--private APP] [--seconds N]
+```
+
+Hold **Right Ctrl** and speak, release it to send; again for the next
+request, until Esc twice. Right Ctrl alone does nothing in ordinary apps, so
+holding it never types into the window in front. While the key is held the
+client records the default recording device through WASAPI (shared mode,
+asked for PCM16 24 kHz mono, which Windows converts to) and streams it to the
+brain as `audio_in` frames; on release it sends `input.audio.end`, and the
+brain transcribes it with its speech-to-text and plans the task. The
+microphone is opened at each press and closed at each release. The terminal
+prints what the brain heard (the task title), the command results, and
+`ended: ...` when nothing was heard. Each request gets `--seconds` to finish.
+
+The brain needs a speech-to-text it is allowed to use, for example Gemini
+with the same key as the planner:
+
+```powershell
+$env:GEMINI_API_KEY = "..."
+freefall-brain.cmd --provider gemini:gemini-3.1-flash-lite --stt gemini:gemini-3.1-flash-lite
+```
+
+The MSI's brain has no on-device speech engine yet (no ONNX Runtime in its
+lock), so `parakeet:v3` and the other models on this computer do not work
+with it. If Windows refuses the microphone, allow desktop apps under
+Settings > Privacy & security > Microphone.
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |

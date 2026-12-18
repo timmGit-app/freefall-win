@@ -127,6 +127,8 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    /// Sequence of `audio_in` frames (push to talk), apart from screen frames.
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -164,6 +166,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -287,6 +290,28 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Push to talk: send recorded PCM16 24 kHz mono audio as `audio_in`
+    /// frames of at most 100 ms each. Nothing is sent after Esc twice.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
+        for chunk in crate::voice::chunks(pcm) {
+            self.audio_seq += 1;
+            let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, chunk);
+            self.t.send_binary(frame)?;
+        }
+        Ok(())
+    }
+
+    /// Push to talk ended: the brain transcribes what it got and plans it.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's

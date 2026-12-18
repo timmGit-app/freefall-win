@@ -34,6 +34,15 @@ fn now() -> f64 {
 /// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the user holds the talk key (Right Ctrl) right now, set on the
+/// hook thread. Push to talk reads it; the key still reaches the app in front.
+static TALK: AtomicBool = AtomicBool::new(false);
+
+/// Whether the talk key is held. False once the hooks are lost.
+pub fn talk_held() -> bool {
+    !LOST.load(Ordering::SeqCst) && TALK.load(Ordering::SeqCst)
+}
+
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
 pub fn user_input_count() -> u64 {
@@ -61,6 +70,9 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if let Some(down) = hooks::talk_key(wparam.0 as u32, k.vkCode, k.dwExtraInfo) {
+            TALK.store(down, Ordering::SeqCst);
+        }
         forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
     }
     // SAFETY: always pass the event on; the monitor never swallows input.

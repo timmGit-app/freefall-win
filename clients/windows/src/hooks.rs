@@ -27,6 +27,22 @@ pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const VK_ESCAPE: u32 = 0x1B;
+/// The talk key: Right Ctrl. Alone it does nothing in ordinary apps, so
+/// holding it to speak never types into the window in front.
+pub const VK_RCONTROL: u32 = 0xA3;
+
+/// Whether a keyboard event presses (`Some(true)`) or releases
+/// (`Some(false)`) the talk key. The agent's own tagged input never counts.
+pub fn talk_key(wparam: u32, vk: u32, extra: usize) -> Option<bool> {
+    if vk != VK_RCONTROL || extra as i64 == freefall_client_core::safety::EVENT_TAG {
+        return None;
+    }
+    match wparam {
+        WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+        WM_KEYUP | WM_SYSKEYUP => Some(false),
+        _ => None,
+    }
+}
 
 /// What a GetMessageW return value means for a message loop: a message to
 /// dispatch (non-zero), WM_QUIT (0), or an error (-1). Treating -1 as a
@@ -118,6 +134,20 @@ mod tests {
         assert_eq!(a.observe(ours(0.0), true), Decision::Ignore);
         assert_eq!(a.observe(ours(0.1), true), Decision::Ignore);
         assert!(!a.kill.stopped());
+    }
+
+    #[test]
+    fn only_the_users_right_ctrl_is_the_talk_key() {
+        assert_eq!(talk_key(WM_KEYDOWN, VK_RCONTROL, 0), Some(true));
+        assert_eq!(talk_key(WM_SYSKEYDOWN, VK_RCONTROL, 0), Some(true), "with Alt held");
+        assert_eq!(talk_key(WM_KEYUP, VK_RCONTROL, 0), Some(false));
+        assert_eq!(talk_key(WM_KEYDOWN, 0xA2, 0), None, "left Ctrl is not it");
+        assert_eq!(
+            talk_key(WM_KEYDOWN, VK_RCONTROL, EXTRA_INFO),
+            None,
+            "the agent's own press"
+        );
+        assert_eq!(talk_key(0x0999, VK_RCONTROL, 0), None);
     }
 
     #[test]
