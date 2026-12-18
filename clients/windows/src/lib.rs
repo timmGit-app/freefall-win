@@ -25,6 +25,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod launch;
 pub mod uia;
 pub mod winlist;
 
@@ -169,6 +170,10 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         confirmer: (a.mode == Mode::Drive).then(|| {
             Box::new(win::confirm::WinConfirm::default()) as Box<dyn freefall_client_core::session::Confirmer>
         }),
+        // Drive: `open "Discord"` opens a Start menu app (or a web link)
+        // instead of a Start search that ends with an unchecked Return.
+        launcher: (a.mode == Mode::Drive)
+            .then(|| Box::new(win::launch::open) as freefall_client_core::session::Launcher),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -183,6 +188,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         talk: None,
         drive_ask: None,
         confirmer: None,
+        launcher: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

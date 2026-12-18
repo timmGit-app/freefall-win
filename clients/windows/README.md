@@ -6,7 +6,7 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -46,7 +46,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 ## Push to talk (`--voice`)
 
 ```
-freefall-windows --voice [--mode dry-run|background|guide] [--private APP] [--seconds N]
+freefall-windows --voice [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
 ```
 
 Hold **Right Ctrl** and speak, release it to send; again for the next
@@ -108,7 +108,12 @@ the focus, so the app in front, even the Start menu search, stays as it
 was; answer it with the mouse. Esc twice or no answer within 45 s means no.
 Clicks while it is up answer it and never count as taking over, and for 2 s
 after the answer moving the pointer does not either (a click, a key or a
-scroll still does). The brain gives drive
+scroll still does). In drive mode the client also opens apps itself for
+`open "Name"`: a Start menu shortcut with that name (never an uninstaller),
+Notepad, Calculator, Paint, File Explorer or Settings (English or French
+names), or an http(s) link in the default browser; never a path or a
+command line (`launch.rs`). So opening Discord needs no Start search, and no
+Return the safety gate must ask about. The brain gives drive
 mode only to the client that started it (the owner token), so run
 `freefall-windows` alone, with the provider and key set in its terminal:
 

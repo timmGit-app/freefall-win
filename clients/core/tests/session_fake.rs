@@ -1196,3 +1196,51 @@ fn the_answering_click_and_the_hand_moving_away_never_stop_the_confirmed_action(
     let nack = brain.expect("computer.input.nack");
     assert_eq!(nack["cmd_ids"], json!(["c3"]));
 }
+
+#[test]
+fn drive_opens_apps_with_the_launcher_and_says_it_can() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    c.set_launcher(Box::new(move |name: &str| {
+        seen.borrow_mut().push(name.to_string());
+        if name == "Discord" {
+            Ok(("app".to_string(), "Discord".to_string()))
+        } else {
+            Err(format!("open_not_found: no app named \"{name}\" in the Start menu"))
+        }
+    }));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(
+        create["capabilities"].as_array().unwrap().contains(&json!("open")),
+        "{create}"
+    );
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "open \"Discord\""), cmd("c2", "open \"Nope\"")]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["open"], json!("app"));
+    assert_eq!(r[0]["observed"]["opened_app"], json!("Discord"));
+    assert!(r[1]["error"].as_str().unwrap().starts_with("open_not_found:"), "{r:?}");
+    assert_eq!(*asked.borrow(), ["Discord", "Nope"]);
+}
+
+#[test]
+fn without_a_launcher_open_is_refused_and_not_offered() {
+    let (mut c, mut brain, _) = drive_session();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "open \"Discord\"")]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert!(r[0]["error"].as_str().unwrap().contains("cannot open apps"), "{r:?}");
+}

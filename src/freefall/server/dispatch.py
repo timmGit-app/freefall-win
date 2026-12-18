@@ -395,10 +395,16 @@ def _cmd_serial(cmd_id) -> int:
 
 
 def recoverable(error, mode):
-    """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    """The planner hint for a client refusal it may recover from, else None.
+    In Drive mode only an `open` that found nothing: it posted no input."""
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if mode == "drive" and code == "open_not_found":
+        return RECOVERY_HINTS[code]
+    if mode not in ("background", "dry-run"):
+        return None
+    return RECOVERY_HINTS.get(code)
 
 
 def client_to_session(at, frame):

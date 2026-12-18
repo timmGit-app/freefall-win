@@ -98,6 +98,11 @@ pub trait Confirmer {
     fn close(&mut self);
 }
 
+/// Opens an app by name or a web link for `open "..."` in drive mode, and
+/// says what it opened: (`"app"` or `"url"`, the name to show). An error is
+/// the refusal the brain reads (an app it cannot find, a target it refuses).
+pub type Launcher = Box<dyn FnMut(&str) -> Result<(String, String), String>>;
+
 /// The longest a confirmation waits for the user: under the brain's own 60 s,
 /// so a late "yes" can never approve something the brain already dropped.
 pub const CONFIRM_WAIT: Duration = Duration::from_secs(45);
@@ -185,6 +190,8 @@ pub struct Client<T: Transport> {
     confirming: bool,
     /// Until then, pointer moves do not take over ([`ANSWER_MOVE_GRACE`]).
     move_grace_until: Option<Instant>,
+    /// `open "..."` in drive mode (capability `open`). None: refused.
+    launcher: Option<Launcher>,
     /// Brain messages read while a confirmation waited, handed out by `pump`
     /// first, in order.
     backlog: VecDeque<Incoming>,
@@ -221,6 +228,7 @@ impl<T: Transport> Client<T> {
             confirmer: None,
             confirming: false,
             move_grace_until: None,
+            launcher: None,
             backlog: VecDeque::new(),
         }
     }
@@ -228,6 +236,12 @@ impl<T: Transport> Client<T> {
     /// Ask the user about risky actions with `c` instead of denying them.
     pub fn set_confirmer(&mut self, c: Box<dyn Confirmer>) {
         self.confirmer = Some(c);
+    }
+
+    /// Run `open "..."` with `l` in drive mode. Set before [`Client::start`]:
+    /// the session then tells the brain it can open apps (capability `open`).
+    pub fn set_launcher(&mut self, l: Launcher) {
+        self.launcher = Some(l);
     }
 
     /// Show one confirmation and wait for the answer, at most
@@ -306,6 +320,10 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.launcher.is_some() && self.cfg.mode == Mode::Drive && target_app.is_none() {
+            // Opening brings an app to the front: drive mode on the whole screen only.
+            capabilities.push("open".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -756,7 +774,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -765,6 +783,13 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+            && let Some(launch) = self.launcher.as_mut()
+        {
+            let (kind, shown) = launch(name)?;
+            return Ok(json!({ "via": "shell", "open": kind, "opened_app": shown }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

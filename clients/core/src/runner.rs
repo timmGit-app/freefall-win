@@ -83,7 +83,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -177,6 +177,9 @@ pub struct RunHooks {
     /// Asks the user about each risky action. None: every confirmation is
     /// denied.
     pub confirmer: Option<Box<dyn crate::session::Confirmer>>,
+    /// Opens apps and links for `open "..."` in drive mode. None: the
+    /// brain is not told it can, and such a line is refused.
+    pub launcher: Option<crate::session::Launcher>,
 }
 
 impl RunHooks {
@@ -191,6 +194,7 @@ impl RunHooks {
             talk: None,
             drive_ask: None,
             confirmer: None,
+            launcher: None,
         }
     }
 }
@@ -259,6 +263,9 @@ pub fn run_with_output(
     c.set_user_monitor(hooks.user_events);
     if let Some(confirmer) = hooks.confirmer.take() {
         c.set_confirmer(confirmer);
+    }
+    if let Some(launcher) = hooks.launcher.take() {
+        c.set_launcher(launcher);
     }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));

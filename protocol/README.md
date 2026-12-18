@@ -18,6 +18,11 @@ validates against the schema; binary frames carry media with a 13-byte header
 - `x-draw`: drawing on screen (shapes, ink, the answer card): the lines, options,
   limits and user controls. The macOS client implements it; Windows and Linux
   are marked TODO there and do not send the `draw` capability yet.
+- `open` (capability): the client opens apps and web links itself for
+  `open "Name"`. The Windows client sends it in Drive mode on the whole
+  screen, and the brain then lists `open` in the Windows planner prompt
+  instead of the Start search; a name it cannot find answers
+  `open_not_found`, which the planner may recover from even in Drive mode.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
