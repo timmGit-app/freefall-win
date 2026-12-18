@@ -160,8 +160,8 @@ mod tests {
 
     fn menu() -> Vec<PathBuf> {
         [
-            r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord Inc\Discord.lnk",
-            r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord Inc\Uninstall Discord.lnk",
+            r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Discord Inc\Discord.lnk",
+            r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Discord Inc\Uninstall Discord.lnk",
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk",
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Notepad++.lnk",
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk",
