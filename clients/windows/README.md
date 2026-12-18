@@ -50,13 +50,14 @@ freefall-windows --voice [--mode dry-run|background|guide] [--private APP] [--se
 ```
 
 Hold **Right Ctrl** and speak, release it to send; again for the next
-request, until Esc twice. Right Ctrl alone does nothing in ordinary apps, so
+request, until Esc twice. Or tap it (shorter than half a second), speak with
+your hands free, and tap it again to send. Right Ctrl alone does nothing in ordinary apps, so
 holding it never types into the window in front. While the key is held the
 client records the default recording device through WASAPI (shared mode,
 asked for PCM16 24 kHz mono, which Windows converts to) and streams it to the
 brain as `audio_in` frames; on release it sends `input.audio.end`, and the
 brain transcribes it with its speech-to-text and plans the task. The
-microphone is opened at each press and closed at each release. The terminal
+microphone is opened at each press and closed when the request is sent. The terminal
 prints what the brain heard (the task title), the command results, and
 `ended: ...` when nothing was heard. Each request gets `--seconds` to finish.
 

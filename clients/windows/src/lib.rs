@@ -157,12 +157,14 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         // Push to talk: Right Ctrl from the hooks, WASAPI for the microphone.
+        // A tap listens hands free until the next press.
         talk: a.voice.then(|| freefall_client_core::voice::Talk {
             held: Box::new(win::monitor::talk_held),
             mic: Box::new(win::mic::WinMic::default()),
+            tap: freefall_client_core::voice::TAP,
         }),
         // Drive: the run asks for "drive" in this terminal first, and every
-        // risky action opens a Yes/No box (No by default).
+        // risky action opens a Oui/Non window that never takes the focus.
         drive_ask: Some(Box::new(freefall_client_core::consent::ask_terminal)),
         confirmer: (a.mode == Mode::Drive).then(|| {
             Box::new(win::confirm::WinConfirm::default()) as Box<dyn freefall_client_core::session::Confirmer>

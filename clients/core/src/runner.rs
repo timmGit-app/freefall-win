@@ -392,14 +392,31 @@ fn voice_loop<T: Transport>(
         if !(talk.held)() {
             continue;
         }
+        let pressed = Instant::now();
         // A frame of what the user looks at while asking.
         c.capture_once()?;
         talk.mic.start()?;
         output("listening... (release Right Ctrl to send)".into());
-        let pressed = Instant::now();
         let mut recorded = 0usize;
         let cap = Duration::from_secs(voice::MAX_TALK_SECONDS);
-        while (talk.held)() && pressed.elapsed() < cap {
+        // Held: push to talk, sent at release. Released within the tap
+        // time: hands free, sent at the next press.
+        let mut hands_free = false;
+        let mut was_held = true;
+        while pressed.elapsed() < cap {
+            let held = (talk.held)();
+            if hands_free {
+                if held && !was_held {
+                    break;
+                }
+            } else if !held {
+                if pressed.elapsed() >= talk.tap {
+                    break;
+                }
+                hands_free = true;
+                output(voice::HANDS_FREE_HINT.into());
+            }
+            was_held = held;
             let pcm = talk.mic.read()?;
             recorded += pcm.len();
             c.send_audio(&pcm)?;
@@ -1052,6 +1069,7 @@ mod tests {
         let talk = Talk {
             held: held_for(5),
             mic: Box::new(mic),
+            tap: Duration::ZERO,
         };
         let mut out = Vec::new();
         voice_loop(&mut c, talk, Duration::from_secs(5), &mut |l| out.push(l)).unwrap();
@@ -1076,6 +1094,39 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_listens_hands_free_until_the_next_press_sends() {
+        use crate::protocol::ev;
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let reply = vec![(
+            ev::TASK_UPDATED,
+            json!({"task_id": 1, "state": "done", "title": "allume Discord"}),
+        )];
+        let brain = voice_brain(brain, reply, answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mut mic = voice::FakeMic::tone(0.2);
+        mic.open = false;
+        // Pressed, released at once (a tap), five reads hands free, then
+        // pressed again: that press sends.
+        let mut keys = vec![true, false, false, false, false, false, true].into_iter();
+        let talk = Talk {
+            held: Box::new(move || keys.next().unwrap_or(false)),
+            mic: Box::new(mic),
+            tap: Duration::from_secs(60),
+        };
+        let mut out = Vec::new();
+        voice_loop(&mut c, talk, Duration::from_secs(5), &mut |l| out.push(l)).unwrap();
+        drop(c);
+        let (bytes, _, _, ends) = brain.join().unwrap();
+        assert_eq!(ends, 1, "one request, sent by the second press");
+        assert_eq!(bytes, (voice::BYTES_PER_SECOND as f32 * 0.2) as usize, "all of it");
+        assert!(out.iter().any(|l| l == voice::HANDS_FREE_HINT), "{out:?}");
+        assert!(out.iter().any(|l| l == "heard: allume Discord"), "{out:?}");
+    }
+
+    #[test]
     fn nothing_heard_ends_the_turn_and_waits_for_the_next_press() {
         use crate::protocol::ev;
         use crate::transport::mem_pair;
@@ -1088,6 +1139,7 @@ mod tests {
         let talk = Talk {
             held: held_for(2),
             mic: Box::new(voice::FakeMic::tone(0.05)),
+            tap: Duration::ZERO,
         };
         let mut out = Vec::new();
         voice_loop(&mut c, talk, Duration::from_secs(30), &mut |l| out.push(l)).unwrap();

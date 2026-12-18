@@ -2,10 +2,11 @@
 //!
 //! While the talk key is held, the microphone records and the client streams
 //! the audio to the brain as `audio_in` media frames (PCM16 little endian,
-//! 24 kHz, mono). On release it sends `input.audio.end`, and the brain
+//! 24 kHz, mono). A short tap of the key instead keeps listening hands free
+//! until the next press. At the end it sends `input.audio.end`, and the brain
 //! transcribes the recording with its speech-to-text and plans the task, as
-//! for the macOS app. The microphone is opened at each press and closed at
-//! each release, so it is never open between two requests.
+//! for the macOS app. The microphone is opened at each press and closed when
+//! the request is sent, so it is never open between two requests.
 //!
 //! Everything here is OS-neutral; the OS crates add a real [`Microphone`]
 //! (WASAPI on Windows) and a talk key read from their input monitor.
@@ -21,7 +22,16 @@ pub const MAX_CHUNK_BYTES: usize = BYTES_PER_SECOND / 10;
 pub const MAX_TALK_SECONDS: u64 = 120;
 
 /// What the terminal says once the session waits for the talk key.
-pub const TALK_HINT: &str = "hold Right Ctrl and speak, release it to send. Esc twice quits.";
+pub const TALK_HINT: &str =
+    "hold Right Ctrl and speak, release it to send; or tap it, speak, and tap it again to send. Esc twice quits.";
+
+/// What the terminal says once a tap started hands-free listening.
+pub const HANDS_FREE_HINT: &str = "listening hands free... (tap Right Ctrl again to send)";
+
+/// A press of the talk key shorter than this is a tap: listening goes on
+/// hands free until the next press, which sends. A longer press is push to
+/// talk, sent at release. No useful request fits in half a second.
+pub const TAP: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A microphone that records brain audio: PCM16 little endian, 24 kHz, mono.
 pub trait Microphone {
@@ -39,6 +49,9 @@ pub struct Talk {
     /// the agent's tagged input).
     pub held: Box<dyn FnMut() -> bool>,
     pub mic: Box<dyn Microphone>,
+    /// A press released sooner than this is a tap ([`TAP`]); zero turns
+    /// taps off (every release sends).
+    pub tap: std::time::Duration,
 }
 
 /// Split PCM16 bytes into `audio_in` payloads of at most [`MAX_CHUNK_BYTES`],
