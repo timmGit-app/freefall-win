@@ -85,6 +85,23 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// How a client with a screen asks the user to approve one risky action
+/// (`confirm.request`): it shows the question without blocking, then the
+/// session polls it while it keeps the brain connection alive. No answer in
+/// time, Esc twice, or a closed brain means no.
+pub trait Confirmer {
+    /// Show the question. `summary` is the action the brain wants to run.
+    fn open(&mut self, summary: &str) -> Result<(), String>;
+    /// The user's answer once given (true: do it).
+    fn poll(&mut self) -> Option<bool>;
+    /// Take the question off the screen (no answer, or the session stopped).
+    fn close(&mut self);
+}
+
+/// The longest a confirmation waits for the user: under the brain's own 60 s,
+/// so a late "yes" can never approve something the brain already dropped.
+pub const CONFIRM_WAIT: Duration = Duration::from_secs(45);
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -153,6 +170,15 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Asks the user about risky actions. None: every confirmation is
+    /// answered by `cfg.confirm` (deny by default).
+    confirmer: Option<Box<dyn Confirmer>>,
+    /// Set while a confirmation is on screen: the user's clicks and keys
+    /// answer it and never count as taking over (Esc twice still stops).
+    confirming: bool,
+    /// Brain messages read while a confirmation waited, handed out by `pump`
+    /// first, in order.
+    backlog: VecDeque<Incoming>,
 }
 
 impl<T: Transport> Client<T> {
@@ -183,7 +209,55 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            confirmer: None,
+            confirming: false,
+            backlog: VecDeque::new(),
         }
+    }
+
+    /// Ask the user about risky actions with `c` instead of denying them.
+    pub fn set_confirmer(&mut self, c: Box<dyn Confirmer>) {
+        self.confirmer = Some(c);
+    }
+
+    /// Show one confirmation and wait for the answer, at most
+    /// [`CONFIRM_WAIT`]. Meanwhile the brain connection stays alive (its
+    /// messages wait in the backlog) and Esc twice still stops everything.
+    fn ask_user(&mut self, summary: &str) -> Result<bool, String> {
+        let Some(mut asker) = self.confirmer.take() else {
+            return Ok(false);
+        };
+        let answer = self.wait_for_answer(asker.as_mut(), summary);
+        asker.close();
+        self.confirming = false;
+        self.confirmer = Some(asker);
+        answer
+    }
+
+    fn wait_for_answer(&mut self, asker: &mut dyn Confirmer, summary: &str) -> Result<bool, String> {
+        asker.open(summary)?;
+        self.confirming = true;
+        let until = Instant::now() + CONFIRM_WAIT;
+        while Instant::now() < until {
+            if let Some(answer) = asker.poll() {
+                return Ok(answer && !self.stopped);
+            }
+            self.poll_user()?;
+            if self.stopped {
+                return Ok(false);
+            }
+            // Reading answers the brain's pings; keep what it says for later.
+            match self.t.recv(Duration::from_millis(50))? {
+                None => {}
+                Some(Incoming::Closed) => {
+                    self.backlog.push_back(Incoming::Closed);
+                    return Ok(false);
+                }
+                Some(m) => self.backlog.push_back(m),
+            }
+        }
+        self.log.push("confirmation: no answer in time, not done".into());
+        Ok(false)
     }
 
     pub fn now(&self) -> f64 {
@@ -420,7 +494,11 @@ impl<T: Transport> Client<T> {
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let next = match self.backlog.pop_front() {
+            Some(m) => Some(m),
+            None => self.t.recv(timeout)?,
+        };
+        let text = match next {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -452,7 +530,13 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if self.confirmer.is_some() {
+                    self.ask_user(&r.summary)?
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -749,7 +833,7 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
+        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide) && !self.confirming;
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {

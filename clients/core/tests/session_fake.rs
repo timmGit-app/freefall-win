@@ -1042,3 +1042,105 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+/// A confirmation box that answers after `polls` looks (None: never).
+struct ScriptedConfirm {
+    answer: Option<bool>,
+    polls: usize,
+    log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl freefall_client_core::session::Confirmer for ScriptedConfirm {
+    fn open(&mut self, summary: &str) -> Result<(), String> {
+        self.log.borrow_mut().push(format!("open {summary}"));
+        Ok(())
+    }
+    fn poll(&mut self) -> Option<bool> {
+        if self.polls > 0 {
+            self.polls -= 1;
+            return None;
+        }
+        self.answer
+    }
+    fn close(&mut self) {
+        self.log.borrow_mut().push("close".into());
+    }
+}
+
+#[test]
+fn a_confirmation_asks_the_user_and_keeps_what_the_brain_said_meanwhile() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: Some(true),
+        polls: 3,
+        log: log.clone(),
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    // Said while the box waits: kept, and handed out after the answer.
+    brain.say("say", json!({"text": "en attente"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert_eq!(*log.borrow(), ["open press return (send)", "close"]);
+    assert!(c.said.is_empty(), "not read yet");
+    c.pump(T).unwrap();
+    assert_eq!(c.said, ["en attente"]);
+}
+
+#[test]
+fn esc_twice_while_a_confirmation_waits_says_no() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: None,
+        polls: 0,
+        log: log.clone(),
+    }));
+    let mut polls = 0;
+    c.set_user_monitor(Box::new(move || {
+        polls += 1;
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        // A click first: it answers the box and never takes over.
+        match polls {
+            1 => vec![UserEvent {
+                kind: UserEventKind::MouseDown,
+                tag: 0,
+                t: 0.5,
+            }],
+            3 => vec![esc(1.0), esc(1.2)],
+            _ => vec![],
+        }
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "summary": "delete file", "countdown_s": 60}),
+    );
+    let started = Instant::now();
+    c.pump(T).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "Esc twice ends the wait at once"
+    );
+    // The stop is reported first, then the answer: no.
+    let mut replies = Vec::new();
+    while let Some(Incoming::Text(t)) = brain.0.recv(Duration::from_millis(50)).unwrap() {
+        let v: Value = serde_json::from_str(&t).unwrap();
+        replies.push((v["type"].as_str().unwrap().to_string(), v["data"].clone()));
+    }
+    assert!(
+        replies.contains(&("confirm.reply".into(), json!({"confirm_id": "k2", "approved": false}))),
+        "{replies:?}"
+    );
+    assert!(c.stopped());
+    assert_eq!(log.borrow().last().map(String::as_str), Some("close"));
+}

@@ -66,17 +66,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
+    // Drive is allowed only by a client that brings the consent question
+    // (RunHooks::drive_ask, asked in run_with_output before anything
+    // connects); without one it is refused there.
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -179,6 +171,12 @@ pub struct RunHooks {
     /// The talk key and microphone for `--voice`. None: this client cannot
     /// record, and `--voice` is refused before anything is shared.
     pub talk: Option<Talk>,
+    /// Asks the user to allow drive mode for this run. None: drive mode is
+    /// refused before anything connects.
+    pub drive_ask: Option<consent::Ask>,
+    /// Asks the user about each risky action. None: every confirmation is
+    /// denied.
+    pub confirmer: Option<Box<dyn crate::session::Confirmer>>,
 }
 
 impl RunHooks {
@@ -191,6 +189,8 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             talk: None,
+            drive_ask: None,
+            confirmer: None,
         }
     }
 }
@@ -222,7 +222,15 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    // Drive: the user allows it before anything connects or is captured.
+    if a.mode == Mode::Drive {
+        let Some(ask) = hooks.drive_ask.as_mut() else {
+            return Err("drive mode needs a consent question, which this client does not have".into());
+        };
+        consent::drive(ask, &mut output)?;
+    }
     let mut cfg = ClientConfig::new(client_name);
+    cfg.drive_consent = a.mode == Mode::Drive;
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
@@ -249,6 +257,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirmer) = hooks.confirmer.take() {
+        c.set_confirmer(confirmer);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -1111,14 +1122,52 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn drive_is_asked_before_anything_connects() {
+        // No consent question: refused, and nothing tried to connect (the
+        // brain URL is unreachable on purpose).
+        let a = parse_args(&s(&[
+            "--fake",
+            "--mode",
+            "drive",
+            "--text",
+            "hi",
+            "--brain",
+            "ws://127.0.0.1:9/v1/session",
+        ]))
+        .unwrap();
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(err.contains("consent question"), "{err}");
+        // A "no": refused before connecting.
+        let hooks = RunHooks {
+            drive_ask: Some(Box::new(|_| Some("non\n".into()))),
+            ..RunHooks::fake()
+        };
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(err.contains("not allowed"), "{err}");
+        // "drive": allowed, then the connection is tried.
+        let hooks = RunHooks {
+            drive_ask: Some(Box::new(|_| Some("drive\n".into()))),
+            ..RunHooks::fake()
+        };
+        let mut out = Vec::new();
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap_err();
+        assert!(err.contains("brain") && !err.contains("drive"), "{err}");
+        assert_eq!(out, ["drive: allowed for this run"]);
+    }
+
+    #[test]
+    fn dry_run_is_the_default_and_drive_parses() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(
+            parse_args(&s(&["--mode", "drive"])).unwrap().mode,
+            Mode::Drive,
+            "allowed by the consent question, not here"
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

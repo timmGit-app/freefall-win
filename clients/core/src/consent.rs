@@ -175,7 +175,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// The question on stderr, the answer from stdin; None when stdin is not a
 /// terminal (a menu entry, a pipe) or at end of input.
-fn ask_terminal(question: &str) -> Option<String> {
+pub fn ask_terminal(question: &str) -> Option<String> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return None;
@@ -189,11 +189,46 @@ fn ask_terminal(question: &str) -> Option<String> {
     }
 }
 
+/// What drive mode does, asked before anything connects: drive moves the
+/// real pointer and types on the real keyboard.
+pub const DRIVE_QUESTION: &str = "Drive mode uses your real mouse and keyboard: Freefall clicks and types on this \
+computer by itself. Risky actions (send, delete, buy, pay, passwords) open a window that asks you first; \
+no answer means no. Esc twice stops everything, and touching the mouse or keyboard takes over. \
+Type drive and Enter to allow it for this run, anything else to stop: ";
+
+/// Drive mode, for this run only: Ok when the user typed `drive`. Asked on
+/// every run (never remembered) and never answered by `--yes`.
+pub fn drive(ask: &mut Ask, output: &mut dyn FnMut(String)) -> Result<(), String> {
+    match ask(DRIVE_QUESTION) {
+        Some(answer) if answer.trim().eq_ignore_ascii_case("drive") => {
+            output("drive: allowed for this run".into());
+            Ok(())
+        }
+        Some(_) => Err("drive mode not allowed: nothing was shared".into()),
+        None => Err("drive mode needs a yes typed in a terminal: nothing was shared".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn drive_needs_the_word_typed_each_run() {
+        let mut out = Vec::new();
+        let mut ask: Ask = Box::new(|q| {
+            assert!(q.contains("real mouse and keyboard"));
+            Some(" Drive\r\n".into())
+        });
+        assert!(drive(&mut ask, &mut |l| out.push(l)).is_ok());
+        assert_eq!(out, ["drive: allowed for this run"]);
+        let mut no: Ask = Box::new(|_| Some("y\n".into()));
+        assert!(drive(&mut no, &mut |_| {}).unwrap_err().contains("not allowed"));
+        let mut nobody: Ask = Box::new(|_| None);
+        assert!(drive(&mut nobody, &mut |_| {}).unwrap_err().contains("terminal"));
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("freefall-consent-{name}-{}", std::process::id()));

@@ -97,11 +97,26 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive mode (`--mode drive`) uses the real pointer and keyboard. Each run
+asks first, in the terminal, before anything connects: type `drive` to allow
+it for that run (never remembered, never answered by `--yes`). Every risky
+action the brain's safety gate flags (send, delete, buy, pay, credentials)
+opens a Yes/No box, always on top, with No as the default button; closing
+it, Esc twice or no answer within 45 s means no, and the window that was in
+front comes back to the front after the answer. While the box is up, clicks
+and keys answer it and never count as taking over. The brain gives drive
+mode only to the client that started it (the owner token), so run
+`freefall-windows` alone, with the provider and key set in its terminal:
+
+```powershell
+$env:GEMINI_API_KEY = "..."
+$env:FREEFALL_PROVIDER = "gemini:gemini-3.1-flash-lite"
+$env:FREEFALL_STT = "gemini:gemini-3.1-flash-lite"   # for --voice
+freefall-windows --voice --mode drive
+```
+
+The drive fixes above are tested with fakes on any OS and, on the Windows
+runner, by `tests/e2e_windows.rs`; reports from real desktops are welcome.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
