@@ -100,11 +100,14 @@ terminal running `freefall-windows`. The client says so before the first frame.
 Drive mode (`--mode drive`) uses the real pointer and keyboard. Each run
 asks first, in the terminal, before anything connects: type `drive` to allow
 it for that run (never remembered, never answered by `--yes`). Every risky
-action the brain's safety gate flags (send, delete, buy, pay, credentials)
-opens a Yes/No box, always on top, with No as the default button; closing
-it, Esc twice or no answer within 45 s means no, and the window that was in
-front comes back to the front after the answer. While the box is up, clicks
-and keys answer it and never count as taking over. The brain gives drive
+action the brain's safety gate flags (send, delete, buy, pay, credentials,
+or Return and Space where it cannot tell what has the focus) opens a small
+"Oui / Non" window at the top of the screen, always on top. It never takes
+the focus, so the app in front, even the Start menu search, stays as it
+was; answer it with the mouse. Esc twice or no answer within 45 s means no.
+Clicks while it is up answer it and never count as taking over, and for 2 s
+after the answer moving the pointer does not either (a click, a key or a
+scroll still does). The brain gives drive
 mode only to the client that started it (the owner token), so run
 `freefall-windows` alone, with the provider and key set in its terminal:
 

@@ -18,7 +18,7 @@ use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -102,6 +102,13 @@ pub trait Confirmer {
 /// so a late "yes" can never approve something the brain already dropped.
 pub const CONFIRM_WAIT: Duration = Duration::from_secs(45);
 
+/// After the user answers a confirmation, pointer moves do not count as
+/// taking over for this long: the hand that clicked the answer is still on
+/// the mouse while the confirmed action runs (seen live on Windows: a "yes"
+/// click, then moving away, stopped the very action it approved). Clicks,
+/// keys and scrolls still take over at once, and Esc twice still stops.
+pub const ANSWER_MOVE_GRACE: Duration = Duration::from_secs(2);
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -176,6 +183,8 @@ pub struct Client<T: Transport> {
     /// Set while a confirmation is on screen: the user's clicks and keys
     /// answer it and never count as taking over (Esc twice still stops).
     confirming: bool,
+    /// Until then, pointer moves do not take over ([`ANSWER_MOVE_GRACE`]).
+    move_grace_until: Option<Instant>,
     /// Brain messages read while a confirmation waited, handed out by `pump`
     /// first, in order.
     backlog: VecDeque<Incoming>,
@@ -211,6 +220,7 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             confirmer: None,
             confirming: false,
+            move_grace_until: None,
             backlog: VecDeque::new(),
         }
     }
@@ -230,6 +240,7 @@ impl<T: Transport> Client<T> {
         let answer = self.wait_for_answer(asker.as_mut(), summary);
         asker.close();
         self.confirming = false;
+        self.move_grace_until = Some(Instant::now() + ANSWER_MOVE_GRACE);
         self.confirmer = Some(asker);
         answer
     }
@@ -240,6 +251,10 @@ impl<T: Transport> Client<T> {
         let until = Instant::now() + CONFIRM_WAIT;
         while Instant::now() < until {
             if let Some(answer) = asker.poll() {
+                // The click or key that answered may still wait in the
+                // monitor's queue: read it while it still counts as an
+                // answer, not as taking over (Esc twice still stops).
+                self.poll_user()?;
                 return Ok(answer && !self.stopped);
             }
             self.poll_user()?;
@@ -833,7 +848,9 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide) && !self.confirming;
+        let in_grace = matches!(e.kind, UserEventKind::MouseMove)
+            && self.move_grace_until.is_some_and(|until| Instant::now() < until);
+        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide) && !self.confirming && !in_grace;
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {

@@ -1144,3 +1144,55 @@ fn esc_twice_while_a_confirmation_waits_says_no() {
     assert!(c.stopped());
     assert_eq!(log.borrow().last().map(String::as_str), Some("close"));
 }
+
+#[test]
+fn the_answering_click_and_the_hand_moving_away_never_stop_the_confirmed_action() {
+    // Seen live on Windows: "yes" clicked, the pointer moved away, and the
+    // action it approved stopped as "interrupted by the user".
+    let (mut c, mut brain, h) = drive_session();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: Some(true),
+        polls: 0,
+        log: log.clone(),
+    }));
+    let mv = |t| UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t,
+    };
+    c.set_user_monitor(monitor(vec![
+        // Read right after the answer: the click that gave it.
+        vec![CLICK],
+        // Before c1: the hand moving away, fast enough to be a takeover.
+        vec![mv(1.10), mv(1.15), mv(1.20), mv(1.25)],
+        vec![],
+        // Before c3: a click still takes over at once.
+        vec![CLICK],
+    ]));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k3", "cmd_id": "c1", "summary": "press return", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k3", "approved": true})
+    );
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "press return"), cmd("c2", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    let results = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(results.iter().all(|r| r["ok"] == json!(true)), "{results:?}");
+    let keys: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(keys.len(), 4, "{keys:?}"); // down and up for each key
+    brain.say("computer.commands", json!({"cmds": [cmd("c3", "press b")]}));
+    c.pump(T).unwrap();
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(nack["cmd_ids"], json!(["c3"]));
+}
