@@ -75,6 +75,34 @@ lock), so `parakeet:v3` and the other models on this computer do not work
 with it. If Windows refuses the microphone, allow desktop apps under
 Settings > Privacy & security > Microphone.
 
+## Live (`--live`)
+
+```
+freefall-windows --live [--mode dry-run|background|guide|drive] [--private APP]
+```
+
+The microphone stays open and the brain streams it, with about one frame a
+second, to its live model (`live_provider`, `gemini-live:gemini-live-1` by
+default, with the same `GEMINI_API_KEY`). The model acts while you still
+speak: "open Discord, then the conversation with ..., then write ..." starts
+opening Discord before the sentence ends. Every action goes through the same
+safety gate and the same Yes/No window as push to talk, and Esc twice stops
+everything. A tap of **Right Ctrl** mutes the microphone (one more second of
+silence goes out so the model hears the sentence end) and another tap opens
+it again. Live stops by itself after 5 minutes without speech or action. The
+terminal prints `you: ...` and `agent: ...` once each sentence is whole, and
+the command results. The model's voice is not played yet (transcripts only).
+
+```powershell
+$env:GEMINI_API_KEY = "..."
+$env:FREEFALL_PROVIDER = "gemini:gemini-3.1-flash-lite"
+freefall-windows --live --mode drive
+```
+
+Live sends the microphone and the screen continuously to the provider, not
+only while a key is held: on a free API tier the provider may use that input
+to improve its products. Use `--private APP` to send one app only.
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |

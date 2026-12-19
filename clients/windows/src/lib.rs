@@ -107,7 +107,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     // A run without --text only checks the connection: no capture backend,
     // no input hooks; the fake ones stand in and no frame is sent. It still
     // proves the token of the brain this run started.
-    let result = if a.text.is_none() && !a.voice {
+    let result = if a.text.is_none() && !a.voice && !a.live {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -157,9 +157,9 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
-        // Push to talk: Right Ctrl from the hooks, WASAPI for the microphone.
+        // Push to talk and Live: Right Ctrl from the hooks, WASAPI for the microphone.
         // A tap listens hands free until the next press.
-        talk: a.voice.then(|| freefall_client_core::voice::Talk {
+        talk: (a.voice || a.live).then(|| freefall_client_core::voice::Talk {
             held: Box::new(win::monitor::talk_held),
             mic: Box::new(win::mic::WinMic::default()),
             tap: freefall_client_core::voice::TAP,

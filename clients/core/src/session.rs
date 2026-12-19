@@ -216,6 +216,8 @@ pub struct Client<T: Transport> {
     /// Brain messages read while a confirmation waited, handed out by `pump`
     /// first, in order.
     backlog: VecDeque<Incoming>,
+    /// The brain's last `live.state`.
+    live: bool,
 }
 
 impl<T: Transport> Client<T> {
@@ -252,6 +254,7 @@ impl<T: Transport> Client<T> {
             launcher: None,
             focus_reader: None,
             backlog: VecDeque::new(),
+            live: false,
         }
     }
 
@@ -479,6 +482,27 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// Live mode: from now on the brain streams the audio sent with
+    /// [`Client::send_audio`] and the frames to its live model, which acts
+    /// while the user speaks. The brain answers with `live.state`.
+    pub fn live_start(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.send(ev::LIVE_START, &LiveStart::default())
+    }
+
+    /// End Live mode. Sent even after Esc twice, so the model stops listening.
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.live = false;
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Whether the brain's last `live.state` said Live is on.
+    pub fn live(&self) -> bool {
+        self.live
+    }
+
     /// Push to talk ended: the brain transcribes what it got and plans it.
     pub fn end_audio(&mut self) -> Result<(), String> {
         if self.stopped {
@@ -668,7 +692,13 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::LiveState(l) => {
+                if let Some(why) = l.error.as_deref().filter(|_| !l.on) {
+                    self.log.push(format!("live off: {why}"));
+                }
+                self.live = l.on;
+            }
+            BrainEvent::TaskUpdated(_) | BrainEvent::LiveTranscript(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

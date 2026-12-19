@@ -31,6 +31,20 @@ pub const LISTENING_HINT: &str = "listening... (release Right Ctrl to send)";
 /// What the terminal says once a tap started hands-free listening.
 pub const HANDS_FREE_HINT: &str = "listening hands free... (tap Right Ctrl again to send)";
 
+/// What the terminal says while the brain connects its live model.
+pub const LIVE_STARTING: &str = "starting Live...";
+
+/// What the terminal says once Live listens.
+pub const LIVE_HINT: &str =
+    "Live: speak, it acts as you go. Tap Right Ctrl to mute or unmute the microphone. Esc twice quits.";
+
+/// A tap of the talk key in Live.
+pub const LIVE_MUTED: &str = "microphone muted (tap Right Ctrl to unmute)";
+pub const LIVE_UNMUTED: &str = "microphone on";
+
+/// Live ended by itself: nobody spoke and nothing ran for a while.
+pub const LIVE_IDLE_STOP: &str = "Live stopped: no speech and no action for a while";
+
 /// A press of the talk key released within this time after listening
 /// started (or before it started) is a tap: listening goes on hands free
 /// until the next press, which sends. A longer press is push to talk, sent

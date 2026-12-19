@@ -430,6 +430,39 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+/// `live.start`: stream the microphone and frames to the brain's live model.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Play the live model's voice. Anything but true keeps it silent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
+}
+
+/// `live.state`: Live mode went on or off, and why it is off.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub audio_rate: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `live.transcript`: what the user said or the live model answered.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: String,
+    pub text: String,
+    #[serde(default, rename = "final")]
+    pub is_final: Option<bool>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -441,6 +474,8 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
     Other(String),
 }
 
@@ -469,6 +504,8 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -526,6 +563,35 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
+        );
+    }
+
+    #[test]
+    fn parses_live_state_and_transcripts() {
+        let on = r#"{"type":"live.state","data":{"on":true,"provider":"gemini-live-1","fps":1,"audio_rate":24000}}"#;
+        match BrainEvent::parse(on).unwrap() {
+            BrainEvent::LiveState(s) => {
+                assert!(s.on && s.error.is_none());
+                assert_eq!((s.fps, s.audio_rate), (Some(1.0), Some(24000)));
+            }
+            other => panic!("{other:?}"),
+        }
+        let off = r#"{"type":"live.state","data":{"on":false,"provider":null,"error":"no key"}}"#;
+        assert!(
+            matches!(BrainEvent::parse(off).unwrap(), BrainEvent::LiveState(s) if !s.on && s.error.as_deref() == Some("no key"))
+        );
+        let said = r#"{"type":"live.transcript","data":{"role":"user","text":"ouvre Discord","final":true}}"#;
+        match BrainEvent::parse(said).unwrap() {
+            BrainEvent::LiveTranscript(t) => assert_eq!(
+                (t.role.as_str(), t.text.as_str(), t.is_final),
+                ("user", "ouvre Discord", Some(true))
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(serde_json::to_string(&LiveStart::default()).unwrap(), "{}");
+        assert_eq!(
+            BrainEvent::parse(r#"{"type":"live.activity","data":{"who":"agent","active":true}}"#).unwrap(),
+            BrainEvent::Other("live.activity".into())
         );
     }
 }

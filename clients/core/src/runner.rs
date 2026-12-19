@@ -37,6 +37,9 @@ pub struct Args {
     /// Push to talk: hold the talk key and speak, again and again, until
     /// Esc twice. Instead of `--text`.
     pub voice: bool,
+    /// Live: the microphone stays open and the brain's live model acts while
+    /// the user speaks, until Esc twice. Instead of `--text` and `--voice`.
+    pub live: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -49,6 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         voice: false,
+        live: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -62,6 +66,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--voice" => a.voice = true,
+            "--live" => a.live = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -80,10 +85,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.voice && a.text.is_some() {
         return Err("--voice and --text are two ways to ask: pick one".into());
     }
+    if a.live && (a.voice || a.text.is_some()) {
+        return Err("--live is its own way to ask (always listening): drop --voice and --text".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --live] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -285,10 +293,11 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    if a.voice && hooks.talk.is_none() {
-        return Err("--voice needs a microphone, which this client does not have".into());
+    if (a.voice || a.live) && hooks.talk.is_none() {
+        let flag = if a.live { "--live" } else { "--voice" };
+        return Err(format!("{flag} needs a microphone, which this client does not have"));
     }
-    if a.text.is_none() && !a.voice {
+    if a.text.is_none() && !a.voice && !a.live {
         output(NO_SCREEN_SENT.into());
         return Ok(());
     }
@@ -314,6 +323,7 @@ pub fn run_with_output(
             let start = Instant::now();
             wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
         }
+        (None, Some(talk)) if a.live => live_loop(&mut c, talk, &mut output),
         (None, Some(talk)) => voice_loop(&mut c, talk, Duration::from_secs(a.seconds), &mut output),
         (None, None) => unreachable!("checked above"),
     };
@@ -494,6 +504,153 @@ fn voice_loop<T: Transport>(
             c.pump(Duration::from_millis(30))?;
         }
         output(voice::TALK_HINT.into());
+    }
+}
+
+/// How long the brain may take to connect its live model.
+const LIVE_START_WAIT: Duration = Duration::from_secs(20);
+/// Live stops by itself after this long without a word from the user or an
+/// action, so a forgotten window does not stream the microphone for hours.
+pub const LIVE_IDLE: Duration = Duration::from_secs(300);
+/// After a mute, this much silence still goes out, so the model hears the
+/// sentence end instead of waiting for it.
+const MUTE_TAIL_BYTES: usize = voice::BYTES_PER_SECOND;
+
+/// Live: the microphone stays open and the brain's live model hears the user
+/// and sees about one frame a second, so it acts while they still speak.
+/// Every action takes the same path as in push to talk (safety gate,
+/// confirmations, Esc twice). A tap of the talk key mutes or unmutes the
+/// microphone. Ends at Esc twice, when the brain turns Live off, or after
+/// [`LIVE_IDLE`] without speech or action.
+fn live_loop<T: Transport>(c: &mut Client<T>, mut talk: Talk, output: &mut impl FnMut(String)) -> Result<(), String> {
+    output(voice::LIVE_STARTING.into());
+    c.live_start()?;
+    let asked = Instant::now();
+    let fps = loop {
+        c.poll_user()?;
+        if c.stopped() {
+            let _ = c.live_stop();
+            return Ok(());
+        }
+        match c.pump(Duration::from_millis(100))? {
+            Some(BrainEvent::LiveState(s)) if s.on => break s.fps.unwrap_or(1.0),
+            Some(BrainEvent::LiveState(s)) => {
+                let why = s.error.unwrap_or_else(|| "the brain said no".into());
+                return Err(format!("Live did not start: {why}"));
+            }
+            Some(BrainEvent::Error(e)) => output(format!("brain: {}", e.message)),
+            _ => {}
+        }
+        if asked.elapsed() >= LIVE_START_WAIT {
+            let _ = c.live_stop();
+            return Err(format!("Live did not start within {} s", LIVE_START_WAIT.as_secs()));
+        }
+    };
+    c.log.clear();
+    talk.mic.start()?;
+    output(voice::LIVE_HINT.into());
+    let result = live_session(c, &mut talk, frame_interval(fps), LIVE_IDLE, output);
+    let _ = talk.mic.stop();
+    let _ = c.live_stop();
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+    result
+}
+
+/// One frame every `1 / fps` seconds, between two and one every five seconds.
+fn frame_interval(fps: f64) -> Duration {
+    let fps = if fps.is_finite() { fps.clamp(0.2, 2.0) } else { 1.0 };
+    Duration::from_secs_f64(1.0 / fps)
+}
+
+fn live_session<T: Transport>(
+    c: &mut Client<T>,
+    talk: &mut Talk,
+    every: Duration,
+    idle: Duration,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let mut muted = false;
+    let mut tail = 0usize;
+    let mut was_held = (talk.held)();
+    let mut last_frame: Option<Instant> = None;
+    let mut last_activity = Instant::now();
+    // The user's words so far: printed once the model has heard them out.
+    let mut heard = String::new();
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            flush_heard(&mut heard, output);
+            return Ok(());
+        }
+        let held = (talk.held)();
+        if held && !was_held {
+            muted = !muted;
+            tail = 0;
+            output(if muted { voice::LIVE_MUTED } else { voice::LIVE_UNMUTED }.into());
+        }
+        was_held = held;
+        let pcm = talk.mic.read()?;
+        if !muted {
+            c.send_audio(&pcm)?;
+        } else if tail < MUTE_TAIL_BYTES {
+            let n = pcm.len().min(MUTE_TAIL_BYTES - tail);
+            tail += n;
+            c.send_audio(&vec![0u8; n])?;
+        }
+        if last_frame.is_none_or(|t| t.elapsed() >= every) {
+            c.capture_once()?;
+            last_frame = Some(Instant::now());
+        }
+        match c.pump(Duration::from_millis(20))? {
+            Some(BrainEvent::LiveTranscript(t)) if t.role == "user" => {
+                last_activity = Instant::now();
+                heard = t.text.trim().to_string();
+                if t.is_final == Some(true) {
+                    flush_heard(&mut heard, output);
+                }
+            }
+            Some(BrainEvent::LiveTranscript(t)) if t.is_final == Some(true) => {
+                flush_heard(&mut heard, output);
+                if !t.text.trim().is_empty() {
+                    output(format!("agent: {}", t.text.trim()));
+                }
+            }
+            Some(BrainEvent::Commands(_)) => {
+                last_activity = Instant::now();
+                flush_heard(&mut heard, output);
+            }
+            Some(BrainEvent::LiveState(s)) if !s.on => {
+                flush_heard(&mut heard, output);
+                let why = s.error.unwrap_or_else(|| "the brain ended it".into());
+                return Err(format!("Live stopped: {why}"));
+            }
+            Some(BrainEvent::Error(e)) => output(format!("brain: {}", e.message)),
+            _ => {}
+        }
+        for r in c.results.drain(..) {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        for line in log_lines("log", c.log.drain(..).filter(|l| !l.starts_with("no frame"))) {
+            output(line);
+        }
+        if last_activity.elapsed() >= idle {
+            flush_heard(&mut heard, output);
+            output(format!("{} ({} min)", voice::LIVE_IDLE_STOP, idle.as_secs() / 60));
+            return Ok(());
+        }
+    }
+}
+
+fn flush_heard(heard: &mut String, output: &mut impl FnMut(String)) {
+    if !heard.is_empty() {
+        output(format!("you: {}", std::mem::take(heard)));
     }
 }
 
@@ -1229,6 +1386,232 @@ mod tests {
             Some(voice::TALK_HINT),
             "ready for the next press"
         );
+    }
+
+    /// What a scripted Live brain saw.
+    #[derive(Debug, Default)]
+    struct LiveSeen {
+        starts: usize,
+        stops: usize,
+        audio_bytes: usize,
+        silent_bytes: usize,
+        screens: usize,
+    }
+
+    /// A scripted Live brain: answers `live.start` with `state`, and after
+    /// `after` audio frames sends `reply` once and sets `answered`.
+    fn live_brain(
+        mut brain: crate::transport::MemTransport,
+        state: serde_json::Value,
+        after: usize,
+        reply: Vec<(&'static str, serde_json::Value)>,
+        answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<LiveSeen> {
+        use crate::media::{self, MediaKind};
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        std::thread::spawn(move || {
+            let created = serde_json::json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            let mut seen = LiveSeen::default();
+            let (mut id, mut frames, mut sent) = (1, 0, false);
+            loop {
+                match brain.recv(Duration::from_secs(10)).unwrap() {
+                    Some(Incoming::Binary(b)) => match media::decode(&b).unwrap() {
+                        (MediaKind::AudioIn, _, _, pcm) => {
+                            frames += 1;
+                            seen.audio_bytes += pcm.len();
+                            if pcm.iter().all(|&x| x == 0) {
+                                seen.silent_bytes += pcm.len();
+                            }
+                            if frames >= after && !sent {
+                                sent = true;
+                                for (kind, data) in &reply {
+                                    id += 1;
+                                    brain.send_text(encode(kind, Some("s_1"), 1.0, id, data)).unwrap();
+                                }
+                                answered.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        (MediaKind::ScreenFrame, ..) => seen.screens += 1,
+                        other => panic!("unexpected media {other:?}"),
+                    },
+                    Some(Incoming::Text(t)) if t.contains(ev::LIVE_START) => {
+                        seen.starts += 1;
+                        id += 1;
+                        brain
+                            .send_text(encode(ev::LIVE_STATE, Some("s_1"), 1.0, id, &state))
+                            .unwrap();
+                    }
+                    Some(Incoming::Text(t)) if t.contains(ev::LIVE_STOP) => seen.stops += 1,
+                    Some(Incoming::Text(_)) => {}
+                    Some(Incoming::Closed) | None => return seen,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn live_streams_the_microphone_and_frames_prints_what_was_said_and_ends_at_esc() {
+        use crate::protocol::ev;
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let reply = vec![
+            (
+                ev::LIVE_TRANSCRIPT,
+                json!({"role": "user", "text": "ouvre", "final": false}),
+            ),
+            (
+                ev::LIVE_TRANSCRIPT,
+                json!({"role": "user", "text": "ouvre Discord", "final": false}),
+            ),
+            (
+                ev::LIVE_TRANSCRIPT,
+                json!({"role": "agent", "text": "J'ouvre", "final": false}),
+            ),
+            (
+                ev::LIVE_TRANSCRIPT,
+                json!({"role": "agent", "text": "J'ouvre Discord", "final": true}),
+            ),
+        ];
+        let state = json!({"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000});
+        let brain = live_brain(brain, state, 2, reply, answered.clone());
+        let mut c = voice_client(transport, answered);
+        let talk = Talk {
+            held: Box::new(|| false),
+            mic: Box::new(voice::FakeMic::tone(0.2)),
+            tap: voice::TAP,
+        };
+        let mut out = Vec::new();
+        live_loop(&mut c, talk, &mut |l| out.push(l)).unwrap();
+        assert!(c.stopped(), "Esc twice ends Live");
+        drop(c);
+        let seen = brain.join().unwrap();
+        assert_eq!((seen.starts, seen.stops), (1, 1), "live.stop is sent at the end");
+        assert_eq!(seen.audio_bytes, (voice::BYTES_PER_SECOND as f32 * 0.2) as usize);
+        assert_eq!(seen.silent_bytes, 0);
+        assert!(seen.screens >= 1, "a frame once Live is on");
+        assert_eq!(out[0], voice::LIVE_STARTING);
+        assert!(out.iter().any(|l| l == voice::LIVE_HINT), "{out:?}");
+        let said: Vec<&String> = out
+            .iter()
+            .filter(|l| l.starts_with("you:") || l.starts_with("agent:"))
+            .collect();
+        assert_eq!(
+            said,
+            ["you: ouvre Discord", "agent: J'ouvre Discord"],
+            "only whole sentences: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_tap_in_live_mutes_the_microphone_after_one_second_of_silence() {
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let state = json!({"on": true, "provider": "fake-live", "fps": 1});
+        // 2 s of tone in 40 reads. The first key read is the state at the
+        // start; the key goes down before the second read: muted from there. The brain answers after the first 20 frames out.
+        let brain = live_brain(brain, state, 20, vec![], answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mut keys = vec![false, false, true, true, false].into_iter();
+        let talk = Talk {
+            held: Box::new(move || keys.next().unwrap_or(false)),
+            mic: Box::new(voice::FakeMic::tone(2.0)),
+            tap: voice::TAP,
+        };
+        let mut out = Vec::new();
+        live_loop(&mut c, talk, &mut |l| out.push(l)).unwrap();
+        drop(c);
+        let seen = brain.join().unwrap();
+        let chunk = voice::BYTES_PER_SECOND / 20;
+        assert!(out.iter().any(|l| l == voice::LIVE_MUTED), "{out:?}");
+        assert!(
+            !out.iter().any(|l| l == voice::LIVE_UNMUTED),
+            "one press, one toggle: {out:?}"
+        );
+        assert_eq!(
+            seen.audio_bytes - seen.silent_bytes,
+            chunk,
+            "one read of voice, then muted"
+        );
+        assert_eq!(
+            seen.silent_bytes,
+            voice::BYTES_PER_SECOND,
+            "one second of silence, then nothing"
+        );
+    }
+
+    #[test]
+    fn live_refused_by_the_brain_says_why_and_never_opens_the_microphone() {
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let state = json!({"on": false, "provider": "gemini-live-1", "error": "no GEMINI_API_KEY"});
+        let brain = live_brain(brain, state, 1, vec![], answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mic = voice::FakeMic::tone(0.1);
+        let talk = Talk {
+            held: Box::new(|| false),
+            mic: Box::new(mic),
+            tap: voice::TAP,
+        };
+        let err = live_loop(&mut c, talk, &mut |_| {}).unwrap_err();
+        assert_eq!(err, "Live did not start: no GEMINI_API_KEY");
+        drop(c);
+        assert_eq!(brain.join().unwrap().audio_bytes, 0, "nothing recorded");
+    }
+
+    #[test]
+    fn live_stops_by_itself_when_nobody_speaks() {
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let brain = live_brain(brain, json!({"on": true}), usize::MAX, vec![], answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mut talk = Talk {
+            held: Box::new(|| false),
+            mic: Box::new(voice::FakeMic::tone(0.1)),
+            tap: voice::TAP,
+        };
+        talk.mic.start().unwrap();
+        let mut out = Vec::new();
+        live_session(
+            &mut c,
+            &mut talk,
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+            &mut |l| out.push(l),
+        )
+        .unwrap();
+        assert!(out.last().unwrap().starts_with(voice::LIVE_IDLE_STOP), "{out:?}");
+        drop(c);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn live_is_its_own_flag_and_needs_a_microphone() {
+        assert!(parse_args(&s(&["--live"])).unwrap().live);
+        for other in [&["--live", "--voice"][..], &["--live", "--text", "hi"]] {
+            assert!(parse_args(&s(other)).unwrap_err().contains("--live is its own way"));
+        }
+        assert_eq!(frame_interval(1.0), Duration::from_secs(1));
+        assert_eq!(frame_interval(50.0), Duration::from_millis(500), "at most two a second");
+        assert_eq!(frame_interval(f64::NAN), Duration::from_secs(1));
+        let (url, _brain) = stub_brain(anthropic_brain());
+        let a = Args {
+            live: true,
+            ..parse_args(&s(&["--brain", &url])).unwrap()
+        };
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(err.contains("--live needs a microphone"), "{err}");
     }
 
     #[test]
