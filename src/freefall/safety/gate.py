@@ -1869,8 +1869,12 @@ class SafetyGate:
         platform: str | None = None,
         fast_path: bool = True,
         client_checks_typing_focus: bool = False,
+        typing_past_sending: bool = False,
     ):
         self.fast_path = fast_path
+        # `plain_typing`: set by the server for a Windows client that said
+        # so in session.create, never from the brain's own OS.
+        self.typing_past_sending = typing_past_sending
         # The client reads the focus itself before typing a space and asks
         # unless it is a text field (capability `typing.focus`): one plain
         # typed line with a space no longer asks "the focused element is
@@ -2112,15 +2116,16 @@ class SafetyGate:
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
     def plain_typing(self, cmd: Command, held: Iterable[str] = ()) -> bool:
-        """One plain line typed on Windows with no key or button held: it
-        cannot send, delete or pay by itself (Return, a send shortcut or a
-        button press does, each checked on its own), so its check reads past
-        sending words (`risky_beyond_sending`). Asked live on Windows: a send
-        task asked before every word typed and again before Return, where
-        one question, at the send, was enough. Credential, payment and
-        deletion words still ask; a space with no named focus still asks."""
+        """One plain line typed by a Windows client (`typing_past_sending`)
+        with no key or button held: it cannot send, delete or pay by itself
+        (Return, a send shortcut or a button press does, each checked on its
+        own), so its check reads past sending words (`risky_beyond_sending`).
+        Asked live on Windows: a send task asked before every word typed and
+        again before Return, where one question, at the send, was enough.
+        Credential, payment and deletion words still ask; a space with no
+        named focus still asks unless the client checks it."""
         return (
-            self.platform == "windows"
+            self.typing_past_sending
             and cmd.verb in TEXT_VERBS
             and plain_line(cmd.args["text"])
             and not self.held_keys(held)

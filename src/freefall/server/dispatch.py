@@ -137,6 +137,7 @@ class WireGate(SafetyGate):
             confirmations=getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
+            typing_past_sending=getattr(session, "platform", None) == "windows",
             client_checks_typing_focus=(
                 "typing.focus" in getattr(session, "capabilities", ())
                 and session.mode == "drive"

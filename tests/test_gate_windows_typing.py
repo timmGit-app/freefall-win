@@ -30,7 +30,8 @@ def windows_brain(monkeypatch, request):
 
 
 def verdict(line, context=TASK, platform="windows", targets=(), held=(), decider=None):
-    gate = SafetyGate(decider, platform=platform)
+    # As the server builds it for a client that said it runs Windows.
+    gate = SafetyGate(decider, platform=platform, typing_past_sending=platform == "windows")
     return asyncio.run(gate.assess(parse_line(line), None, context, targets=targets, held=held))
 
 
@@ -105,7 +106,7 @@ def test_the_sending_words_and_nothing_else_are_read_past():
 
 
 def test_a_client_that_checks_the_focus_takes_the_space_question():
-    gate = SafetyGate(None, platform="windows", client_checks_typing_focus=True)
+    gate = SafetyGate(None, platform="windows", typing_past_sending=True, client_checks_typing_focus=True)
     assess = lambda line: asyncio.run(gate.assess(parse_line(line), None, TASK))  # noqa: E731
     assert assess('type "salut ça va"').action == "allow"
     # Keys still ask: the client checks only what it types.
@@ -113,3 +114,10 @@ def test_a_client_that_checks_the_focus_takes_the_space_question():
     assert assess("press return").action == "confirm"
     # A line break is a Return.
     assert assess('type "salut ça va\\n"').action == "confirm"
+
+
+def test_a_gate_on_a_windows_brain_host_keeps_its_rules_without_a_windows_client():
+    # The brain's own OS is not the client's: the CLI and older clients keep
+    # every question.
+    gate = SafetyGate(None, platform="windows")
+    assert asyncio.run(gate.assess(parse_line('type "bonjour"'), None, TASK)).action == "confirm"
