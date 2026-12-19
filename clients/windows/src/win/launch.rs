@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::launch::{Target, resolve};
+use crate::launch::{Target, resolve, wait_until_shown};
 
 /// Shortcuts are looked for this deep under each Start menu folder.
 const MAX_DEPTH: usize = 4;
@@ -94,6 +94,17 @@ pub fn open(name: &str) -> Result<(String, String), String> {
         Target::System { exe, .. } => windows_dir().join("System32").join(exe).to_string_lossy().into_owned(),
         Target::Settings => "ms-settings:".into(),
     };
+    // SAFETY: reads which window is in front; no pointer is kept.
+    let before = unsafe { GetForegroundWindow() }.0 as usize;
     shell_open(file)?;
+    // Back only once it shows (or the wait is over): the next screenshot
+    // then has it, and the model does not open it again.
+    wait_until_shown(
+        before,
+        // SAFETY: as above.
+        || unsafe { GetForegroundWindow() }.0 as usize,
+        target.show_wait(),
+        std::thread::sleep,
+    );
     Ok(target.describe())
 }

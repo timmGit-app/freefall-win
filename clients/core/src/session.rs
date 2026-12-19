@@ -103,6 +103,26 @@ pub trait Confirmer {
 /// the refusal the brain reads (an app it cannot find, a target it refuses).
 pub type Launcher = Box<dyn FnMut(&str) -> Result<(String, String), String>>;
 
+/// What has keyboard focus, as the OS reads it, for typing in drive mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusRead {
+    /// A text field or a document: a typed space is a space.
+    Text,
+    /// Something else, described for the question (`button "Supprimer"`):
+    /// a typed space would press it.
+    Other(String),
+    /// Nothing could be read in time.
+    Unknown,
+}
+
+/// Reads the focused element for [`Client::set_focus_reader`].
+pub type FocusReader = Box<dyn FnMut() -> FocusRead>;
+
+/// Capability: in drive mode on the whole screen, this client reads the
+/// focused element before typing text with a space, and asks the user unless
+/// it is a text field. The brain then leaves that question to it.
+pub const TYPING_FOCUS: &str = "typing.focus";
+
 /// The longest a confirmation waits for the user: under the brain's own 60 s,
 /// so a late "yes" can never approve something the brain already dropped.
 pub const CONFIRM_WAIT: Duration = Duration::from_secs(45);
@@ -192,6 +212,7 @@ pub struct Client<T: Transport> {
     move_grace_until: Option<Instant>,
     /// `open "..."` in drive mode (capability `open`). None: refused.
     launcher: Option<Launcher>,
+    focus_reader: Option<FocusReader>,
     /// Brain messages read while a confirmation waited, handed out by `pump`
     /// first, in order.
     backlog: VecDeque<Incoming>,
@@ -229,6 +250,7 @@ impl<T: Transport> Client<T> {
             confirming: false,
             move_grace_until: None,
             launcher: None,
+            focus_reader: None,
             backlog: VecDeque::new(),
         }
     }
@@ -242,6 +264,47 @@ impl<T: Transport> Client<T> {
     /// the session then tells the brain it can open apps (capability `open`).
     pub fn set_launcher(&mut self, l: Launcher) {
         self.launcher = Some(l);
+    }
+
+    /// Read the focused element before typing a space in drive mode. Set
+    /// before [`Client::start`] with a confirmer: the session then tells the
+    /// brain it checks typing itself (capability [`TYPING_FOCUS`]).
+    pub fn set_focus_reader(&mut self, r: FocusReader) {
+        self.focus_reader = Some(r);
+    }
+
+    /// Whether this session checks the focus before typing: drive mode on
+    /// the whole screen, with a reader and someone to ask.
+    fn checks_typing_focus(&self) -> bool {
+        self.focus_reader.is_some()
+            && self.confirmer.is_some()
+            && self.cfg.mode == Mode::Drive
+            && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+    }
+
+    /// Typing `text` in drive mode: a space presses a focused button, so
+    /// text with one goes out only into a text field, or once the user says
+    /// yes. The brain leaves this to the client (capability
+    /// [`TYPING_FOCUS`]): it cannot see the focus on the whole screen, and
+    /// asked before every message typed. `Ok(())`: type it.
+    fn check_typing_focus(&mut self, text: &str) -> Result<(), String> {
+        if !self.checks_typing_focus() || !text.contains(' ') {
+            return Ok(());
+        }
+        let read = self.focus_reader.as_mut().map_or(FocusRead::Unknown, |r| r());
+        let what = match read {
+            FocusRead::Text => return Ok(()),
+            FocusRead::Other(what) => what,
+            FocusRead::Unknown => "unknown".to_string(),
+        };
+        let shown: String = text.chars().take(60).collect();
+        let more = if text.chars().count() > 60 { "..." } else { "" };
+        let summary = format!("type \"{shown}{more}\" (the focused element is {what})");
+        if self.ask_user(&summary)? {
+            Ok(())
+        } else {
+            Err("declined: the user said no to typing there".into())
+        }
     }
 
     /// Show one confirmation and wait for the answer, at most
@@ -324,6 +387,9 @@ impl<T: Transport> Client<T> {
         if self.launcher.is_some() && self.cfg.mode == Mode::Drive && target_app.is_none() {
             // Opening brings an app to the front: drive mode on the whole screen only.
             capabilities.push("open".to_string());
+        }
+        if self.checks_typing_focus() {
+            capabilities.push(TYPING_FOCUS.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -694,6 +760,9 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        if let Line::Type { text } = &line {
+            self.check_typing_focus(text)?;
+        }
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));

@@ -25,10 +25,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
-    IDC_HAND, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_HAND, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowDisplayAffinity, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, w};
 
@@ -183,6 +183,12 @@ fn paint(hwnd: HWND) {
 
 /// Send the answer once, then take the window down.
 fn answer(hwnd: HWND, yes: bool) {
+    // Off the screen before the answer goes out: the confirmed action runs
+    // at once, and the next screenshot must show what it did, not this.
+    // SAFETY: our own window, on its own thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
     // Taken out first: DestroyWindow runs WM_DESTROY, which borrows again.
     let tx = ASK.with(|cell| cell.borrow_mut().as_mut().and_then(|a| a.answer.take()));
     if let Some(tx) = tx {
@@ -325,6 +331,10 @@ fn show(text: String, title: HSTRING, tx: Sender<bool>) -> windows::core::Result
             Some(instance.into()),
             None,
         )?;
+        // Never in the agent's screenshots (Windows 10 2004 and later; an
+        // older system refuses and the window is captured as before): the
+        // model plans on the app, not on a question meant for the user.
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Past the session's own wait, the window answers no and goes.
         SetTimer(

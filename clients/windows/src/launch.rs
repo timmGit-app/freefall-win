@@ -11,6 +11,7 @@
 //! `open_not_found`, which lets the planner fall back to the Start search.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -154,6 +155,47 @@ pub fn resolve(name: &str, shortcuts: &[PathBuf]) -> Result<Target, String> {
     Err(format!("open_not_found: no app named \"{t}\" in the Start menu"))
 }
 
+/// How long `open` waits for the app it opened to come to the front, and
+/// for a web link to show in the browser. Live, Discord showed its window
+/// seconds after the shortcut ran: the next screenshot did not show it yet
+/// and the model opened it again turn after turn.
+pub const APP_SHOW_WAIT: Duration = Duration::from_secs(4);
+pub const LINK_SHOW_WAIT: Duration = Duration::from_millis(2500);
+/// Once a new window is in front, this long more for its first paint.
+pub const FIRST_PAINT: Duration = Duration::from_millis(300);
+/// How often the window in front is read while waiting.
+pub const SHOW_POLL: Duration = Duration::from_millis(100);
+
+impl Target {
+    /// How long opening this waits for it to show.
+    pub fn show_wait(&self) -> Duration {
+        match self {
+            Target::Link(_) => LINK_SHOW_WAIT,
+            _ => APP_SHOW_WAIT,
+        }
+    }
+}
+
+/// Wait until the window in front (`front`) is another than `before`, at
+/// most `cap`, then `FIRST_PAINT` more. True when it changed. An app that was
+/// already in front never changes it: the wait ends at `cap`, nothing more.
+pub fn wait_until_shown<T: PartialEq>(
+    before: T,
+    mut front: impl FnMut() -> T,
+    cap: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let polls = (cap.as_millis() / SHOW_POLL.as_millis().max(1)).max(1);
+    for _ in 0..polls {
+        sleep(SHOW_POLL);
+        if front() != before {
+            sleep(FIRST_PAINT);
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +215,24 @@ mod tests {
 
     fn stem(t: &Target) -> String {
         t.describe().1
+    }
+
+    #[test]
+    fn open_waits_for_a_new_window_in_front_then_its_first_paint() {
+        let mut fronts = vec![1, 1, 1, 2].into_iter();
+        let mut slept = Duration::ZERO;
+        let shown = wait_until_shown(1, || fronts.next().unwrap_or(2), APP_SHOW_WAIT, |d| slept += d);
+        assert!(shown);
+        assert_eq!(slept, SHOW_POLL * 4 + FIRST_PAINT);
+    }
+
+    #[test]
+    fn an_app_already_in_front_ends_the_wait_at_its_cap() {
+        let mut slept = Duration::ZERO;
+        let shown = wait_until_shown(7, || 7, LINK_SHOW_WAIT, |d| slept += d);
+        assert!(!shown);
+        assert_eq!(slept, LINK_SHOW_WAIT);
+        assert!(Target::Link("https://example.com".into()).show_wait() < Target::Settings.show_wait());
     }
 
     #[test]

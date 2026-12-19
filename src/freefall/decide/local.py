@@ -210,6 +210,38 @@ def risky(text: str) -> bool:
     return False
 
 
+# The sending words of RISKY and RISKY_I18N (send, reply, forward, post,
+# publish, submit, in the languages of the lists with word boundaries). One
+# plain line typed into a field cannot send by itself: Return, a send
+# shortcut or a button press does, and each of those is checked on its own.
+# So a send task ("envoie bonjour à Léo") no longer makes its typing ask,
+# while credential, payment and deletion words still do. Lookalike letters
+# are not folded here: "Ѕеnd" still reads as risky (one more question).
+SENDING = re.compile(
+    r"\b(send(?:s|ing)?|sent|resend(?:s|ing)?|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|"
+    r"forward(?:s|ing)?|publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|"
+    r"envía|enviar|envia|manda|mandar|publica|publicar|enviando|envío|envíos|"  # es
+    r"envoie|envoyer|envoyez|envoyant|envoi|publie|publier|publiez|soumettre|soumettez|"  # fr
+    r"sende|senden|sendet|schick|schicke|schicken|veröffentliche|veröffentlichen|absenden|abschicken|"
+    r"einreichen|versenden|versende|verschicken|"  # de
+    r"envie|publique|envio|"  # pt
+    r"отправь|отправить|опубликуй|опубликовать|отправка|отправки|отправляю|отправлять|отправляет|"
+    r"отправьте)\b",  # ru
+    re.I,
+)
+
+
+def without_sending(text: str) -> str:
+    """`text` normalized (`normalize`), its sending words blanked out."""
+    return SENDING.sub(" ", normalize(text))
+
+
+def risky_beyond_sending(text: str) -> bool:
+    """A risk word in `text` other than a sending word: a password, a payment
+    or a deletion still counts."""
+    return risky(without_sending(text))
+
+
 def imperative(text: str) -> bool:
     return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
 

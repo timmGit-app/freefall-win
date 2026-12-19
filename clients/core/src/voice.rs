@@ -25,12 +25,16 @@ pub const MAX_TALK_SECONDS: u64 = 120;
 pub const TALK_HINT: &str =
     "hold Right Ctrl and speak, release it to send; or tap it, speak, and tap it again to send. Esc twice quits.";
 
+/// What the terminal says once the microphone records.
+pub const LISTENING_HINT: &str = "listening... (release Right Ctrl to send)";
+
 /// What the terminal says once a tap started hands-free listening.
 pub const HANDS_FREE_HINT: &str = "listening hands free... (tap Right Ctrl again to send)";
 
-/// A press of the talk key shorter than this is a tap: listening goes on
-/// hands free until the next press, which sends. A longer press is push to
-/// talk, sent at release. No useful request fits in half a second.
+/// A press of the talk key released within this time after listening
+/// started (or before it started) is a tap: listening goes on hands free
+/// until the next press, which sends. A longer press is push to talk, sent
+/// at release. No useful request fits in half a second.
 pub const TAP: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A microphone that records brain audio: PCM16 little endian, 24 kHz, mono.

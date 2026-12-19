@@ -180,6 +180,8 @@ pub struct RunHooks {
     /// Opens apps and links for `open "..."` in drive mode. None: the
     /// brain is not told it can, and such a line is refused.
     pub launcher: Option<crate::session::Launcher>,
+    /// Drive: reads the focused element before typing a space.
+    pub focus: Option<crate::session::FocusReader>,
 }
 
 impl RunHooks {
@@ -195,6 +197,7 @@ impl RunHooks {
             drive_ask: None,
             confirmer: None,
             launcher: None,
+            focus: None,
         }
     }
 }
@@ -266,6 +269,9 @@ pub fn run_with_output(
     }
     if let Some(launcher) = hooks.launcher.take() {
         c.set_launcher(launcher);
+    }
+    if let Some(focus) = hooks.focus.take() {
+        c.set_focus_reader(focus);
     }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
@@ -403,11 +409,17 @@ fn voice_loop<T: Transport>(
         // A frame of what the user looks at while asking.
         c.capture_once()?;
         talk.mic.start()?;
-        output("listening... (release Right Ctrl to send)".into());
+        output(voice::LISTENING_HINT.into());
+        // The tap time counts from here, not from the press: the frame and
+        // the microphone can take longer than a tap (a full-screen grab and
+        // WASAPI start, live on Windows), and a tap released meanwhile was
+        // read as a press of that length and sent nothing.
+        let listening = Instant::now();
         let mut recorded = 0usize;
         let cap = Duration::from_secs(voice::MAX_TALK_SECONDS);
-        // Held: push to talk, sent at release. Released within the tap
-        // time: hands free, sent at the next press.
+        // Held: push to talk, sent at release. Released before listening
+        // started or within the tap time after: hands free, sent at the
+        // next press.
         let mut hands_free = false;
         let mut was_held = true;
         while pressed.elapsed() < cap {
@@ -417,7 +429,7 @@ fn voice_loop<T: Transport>(
                     break;
                 }
             } else if !held {
-                if pressed.elapsed() >= talk.tap {
+                if listening.elapsed() >= talk.tap {
                     break;
                 }
                 hands_free = true;
@@ -1131,6 +1143,63 @@ mod tests {
         assert_eq!(bytes, (voice::BYTES_PER_SECOND as f32 * 0.2) as usize, "all of it");
         assert!(out.iter().any(|l| l == voice::HANDS_FREE_HINT), "{out:?}");
         assert!(out.iter().any(|l| l == "heard: allume Discord"), "{out:?}");
+    }
+
+    /// A microphone that takes `delay` to start, like WASAPI after a
+    /// full-screen grab on a real PC.
+    struct SlowStart {
+        inner: voice::FakeMic,
+        delay: Duration,
+    }
+
+    impl voice::Microphone for SlowStart {
+        fn start(&mut self) -> Result<(), String> {
+            std::thread::sleep(self.delay);
+            self.inner.start()
+        }
+        fn read(&mut self) -> Result<Vec<u8>, String> {
+            self.inner.read()
+        }
+        fn stop(&mut self) -> Result<Vec<u8>, String> {
+            self.inner.stop()
+        }
+    }
+
+    #[test]
+    fn a_tap_released_while_the_microphone_starts_is_still_a_tap() {
+        use crate::protocol::ev;
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let reply = vec![(
+            ev::TASK_UPDATED,
+            json!({"task_id": 1, "state": "done", "title": "ouvre Discord"}),
+        )];
+        let brain = voice_brain(brain, reply, answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mut inner = voice::FakeMic::tone(0.2);
+        inner.open = false;
+        // Starting takes longer than a tap: the key is already up when
+        // listening begins. Before the fix that read as a 300 ms press, sent
+        // nothing, and the next press started a second request.
+        let mic = SlowStart {
+            inner,
+            delay: Duration::from_millis(300),
+        };
+        let mut keys = vec![true, false, false, false, false, false, true].into_iter();
+        let talk = Talk {
+            held: Box::new(move || keys.next().unwrap_or(false)),
+            mic: Box::new(mic),
+            tap: Duration::from_millis(200),
+        };
+        let mut out = Vec::new();
+        voice_loop(&mut c, talk, Duration::from_secs(5), &mut |l| out.push(l)).unwrap();
+        drop(c);
+        let (bytes, _, _, ends) = brain.join().unwrap();
+        assert!(out.iter().any(|l| l == voice::HANDS_FREE_HINT), "{out:?}");
+        assert_eq!(ends, 1, "one request, sent by the second press");
+        assert_eq!(bytes, (voice::BYTES_PER_SECOND as f32 * 0.2) as usize, "all of it");
     }
 
     #[test]

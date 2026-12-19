@@ -174,6 +174,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // instead of a Start search that ends with an unchecked Return.
         launcher: (a.mode == Mode::Drive)
             .then(|| Box::new(win::launch::open) as freefall_client_core::session::Launcher),
+        // Drive: text with a space is typed only into a text field, or once
+        // the user says yes (the brain cannot see the focus on the whole
+        // screen, and asked before every message).
+        focus: (a.mode == Mode::Drive)
+            .then(|| Box::new(win::focus::read) as freefall_client_core::session::FocusReader),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -189,6 +194,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         drive_ask: None,
         confirmer: None,
         launcher: None,
+        focus: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

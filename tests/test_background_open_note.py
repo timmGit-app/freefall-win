@@ -129,3 +129,19 @@ def test_background_open_says_the_app_stays_behind_and_keys_go_to_it(monkeypatch
 def test_no_note_when_the_open_does_not_leave_an_app_behind(monkeypatch, mode, observed):
     told = asyncio.run(run(mode, observed, monkeypatch))
     assert not any(NOTE in t for t in told)
+
+
+def test_drive_open_says_the_app_may_take_seconds_and_not_to_open_it_again(monkeypatch):
+    """Windows drive: Discord showed its window seconds after `open`, the next
+    screenshot did not show it yet, and the model opened it again turn after
+    turn until the user pressed Esc."""
+    told = asyncio.run(run("drive", {"via": "shell", "open": "app", "opened_app": "Discord"}, monkeypatch))
+    assert len(told) >= 2
+    assert "is starting and comes to the front" not in told[0]
+    assert 'open "Safari" ran: the app is starting and comes to the front' in told[1]
+    assert "Do not open it again" in told[1] and "wait 2000" in told[1]
+
+
+def test_drive_open_of_a_link_says_nothing_about_an_app(monkeypatch):
+    told = asyncio.run(run("drive", {"via": "shell", "open": "url"}, monkeypatch))
+    assert not any("is starting and comes to the front" in t for t in told)

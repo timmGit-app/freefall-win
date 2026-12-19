@@ -50,8 +50,9 @@ freefall-windows --voice [--mode dry-run|background|guide|drive] [--private APP]
 ```
 
 Hold **Right Ctrl** and speak, release it to send; again for the next
-request, until Esc twice. Or tap it (shorter than half a second), speak with
-your hands free, and tap it again to send. Right Ctrl alone does nothing in ordinary apps, so
+request, until Esc twice. Or tap it (released before "listening..." shows,
+or within half a second after), speak with your hands free, and tap it again
+to send. Right Ctrl alone does nothing in ordinary apps, so
 holding it never types into the window in front. While the key is held the
 client records the default recording device through WASAPI (shared mode,
 asked for PCM16 24 kHz mono, which Windows converts to) and streams it to the
@@ -108,12 +109,20 @@ the focus, so the app in front, even the Start menu search, stays as it
 was; answer it with the mouse. Esc twice or no answer within 45 s means no.
 Clicks while it is up answer it and never count as taking over, and for 2 s
 after the answer moving the pointer does not either (a click, a key or a
-scroll still does). In drive mode the client also opens apps itself for
+scroll still does). The window is left out of the agent's screenshots
+(Windows 10 2004 and later), so the model plans on the app, not on the
+question. Typing one line never asks just because the task says "send"
+(`envoie`): it cannot send by itself, and Return asks on its own. Before
+typing text with a space the client reads the focused element with UI
+Automation and asks only when it is not a text field, since a space would
+press a focused button (capability `typing.focus`). In drive mode the client also opens apps itself for
 `open "Name"`: a Start menu shortcut with that name (never an uninstaller),
 Notepad, Calculator, Paint, File Explorer or Settings (English or French
 names), or an http(s) link in the default browser; never a path or a
 command line (`launch.rs`). So opening Discord needs no Start search, and no
-Return the safety gate must ask about. The brain gives drive
+Return the safety gate must ask about. `open` answers once a new window is in
+front (at most 4 s), so the next screenshot shows the app and the model does
+not open it again. The brain gives drive
 mode only to the client that started it (the owner token), so run
 `freefall-windows` alone, with the provider and key set in its terminal:
 

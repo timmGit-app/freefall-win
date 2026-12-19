@@ -10,6 +10,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::session::{FocusRead, TYPING_FOCUS};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -1243,4 +1244,122 @@ fn without_a_launcher_open_is_refused_and_not_offered() {
     let r = command(&mut brain, &mut c, json!([cmd("c1", "open \"Discord\"")]));
     assert_eq!(r[0]["ok"], json!(false));
     assert!(r[0]["error"].as_str().unwrap().contains("cannot open apps"), "{r:?}");
+}
+
+/// What each focus read and question did, in order.
+type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+/// A drive session whose client checks the focus before typing a space:
+/// `focus` answers every read, `answer` every question. Also returns the
+/// session.create it sent.
+fn typing_session(focus: FocusRead, answer: bool) -> (Client<MemTransport>, Brain, FakeHandles, Log, Value) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: Some(answer),
+        polls: 0,
+        log: log.clone(),
+    }));
+    let reads = log.clone();
+    c.set_focus_reader(Box::new(move || {
+        reads.borrow_mut().push("read".into());
+        focus.clone()
+    }));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    (c, brain, handles, log, create)
+}
+
+fn typed(h: &FakeHandles) -> usize {
+    h.posted
+        .borrow()
+        .iter()
+        .filter(|(_, e)| e.to_string().contains("unicode"))
+        .count()
+}
+
+#[test]
+fn a_space_typed_into_a_text_field_goes_out_without_a_question() {
+    let (mut c, mut brain, h, log, create) = typing_session(FocusRead::Text, false);
+    assert!(
+        create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(TYPING_FOCUS)),
+        "{create}"
+    );
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour toi\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(typed(&h) > 0);
+    assert_eq!(*log.borrow(), ["read"], "read once, never asked");
+}
+
+#[test]
+fn a_space_typed_onto_a_button_asks_and_a_no_types_nothing() {
+    let (mut c, mut brain, h, log, _) = typing_session(FocusRead::Other("button \"Supprimer\"".into()), false);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour toi\"")]));
+    assert_eq!(r[0]["ok"], json!(false), "{r:?}");
+    assert!(r[0]["error"].as_str().unwrap().starts_with("declined"), "{r:?}");
+    assert_eq!(typed(&h), 0);
+    let log = log.borrow();
+    assert!(
+        log.iter()
+            .any(|l| l == "open type \"bonjour toi\" (the focused element is button \"Supprimer\")"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn an_unknown_focus_asks_and_a_yes_types() {
+    let (mut c, mut brain, h, log, _) = typing_session(FocusRead::Unknown, true);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour toi\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(typed(&h) > 0);
+    assert!(
+        log.borrow()
+            .iter()
+            .any(|l| l.contains("the focused element is unknown")),
+        "{:?}",
+        log.borrow()
+    );
+}
+
+#[test]
+fn one_word_never_reads_the_focus() {
+    let (mut c, mut brain, _, log, _) = typing_session(FocusRead::Unknown, false);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+}
+
+#[test]
+fn without_a_focus_reader_the_brain_keeps_the_question() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    // A reader but nobody to ask: the client cannot check, so it never says it does.
+    c.set_focus_reader(Box::new(|| FocusRead::Text));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(
+        !create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(TYPING_FOCUS)),
+        "{create}"
+    );
 }

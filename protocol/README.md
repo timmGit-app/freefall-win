@@ -23,6 +23,12 @@ validates against the schema; binary frames carry media with a 13-byte header
   screen, and the brain then lists `open` in the Windows planner prompt
   instead of the Start search; a name it cannot find answers
   `open_not_found`, which the planner may recover from even in Drive mode.
+- `typing.focus` (capability): in Drive mode on the whole screen, the client
+  reads the focused element itself before typing text with a space and asks
+  the user unless it is a text field (a space presses a focused button). The
+  brain then drops its own "the focused element is unknown" question for one
+  plain typed line; Return and Space keys still ask. A "no" answers
+  `declined`.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
