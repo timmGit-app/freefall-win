@@ -136,6 +136,22 @@ OPEN_COMMAND_LINE = (
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 
+# A Windows client that says it can (capability `open`, Drive mode only)
+# opens Start menu apps and web links itself: no Start search, so no Return
+# that the safety gate must ask about because it cannot see where it lands.
+_WINDOWS_START_LINE = (
+    "- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."
+)
+_WINDOWS_OPEN_LINES = (
+    '- To open an app, write open "Name" (open "Discord", open "Notepad"); to open a website, open "https://...". '
+    "Use Start (press win, type the name, return) only when open says it found no app by that name.\n"
+    "- ctrl+l focuses the browser address bar, ctrl+t opens a new tab and alt+tab switches apps."
+)
+WINDOWS_OPEN_COMMAND_LINE = (
+    'open "Name"               (open an app from the Start menu: open "Discord")\n'
+    'open "https://example.com" (open a website in the default browser)\n'
+)
+
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
 BACKGROUND_HINT = (
@@ -261,6 +277,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    can_open: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -279,12 +296,18 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    can_open: a Windows client opens apps and links itself (capability
+    `open`): the prompt lists open "Name" instead of the Start search.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if can_open and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
+            "wait MS ", WINDOWS_OPEN_COMMAND_LINE + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

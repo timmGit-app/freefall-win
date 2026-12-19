@@ -6,7 +6,7 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -46,17 +46,19 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 ## Push to talk (`--voice`)
 
 ```
-freefall-windows --voice [--mode dry-run|background|guide] [--private APP] [--seconds N]
+freefall-windows --voice [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
 ```
 
 Hold **Right Ctrl** and speak, release it to send; again for the next
-request, until Esc twice. Right Ctrl alone does nothing in ordinary apps, so
+request, until Esc twice. Or tap it (released before "listening..." shows,
+or within half a second after), speak with your hands free, and tap it again
+to send. Right Ctrl alone does nothing in ordinary apps, so
 holding it never types into the window in front. While the key is held the
 client records the default recording device through WASAPI (shared mode,
 asked for PCM16 24 kHz mono, which Windows converts to) and streams it to the
 brain as `audio_in` frames; on release it sends `input.audio.end`, and the
 brain transcribes it with its speech-to-text and plans the task. The
-microphone is opened at each press and closed at each release. The terminal
+microphone is opened at each press and closed when the request is sent. The terminal
 prints what the brain heard (the task title), the command results, and
 `ended: ...` when nothing was heard. Each request gets `--seconds` to finish.
 
@@ -97,11 +99,42 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive mode (`--mode drive`) uses the real pointer and keyboard. Each run
+asks first, in the terminal, before anything connects: type `drive` to allow
+it for that run (never remembered, never answered by `--yes`). Every risky
+action the brain's safety gate flags (send, delete, buy, pay, credentials,
+or Return and Space where it cannot tell what has the focus) opens a small
+"Oui / Non" window at the top of the screen, always on top. It never takes
+the focus, so the app in front, even the Start menu search, stays as it
+was; answer it with the mouse. Esc twice or no answer within 45 s means no.
+Clicks while it is up answer it and never count as taking over, and for 2 s
+after the answer moving the pointer does not either (a click, a key or a
+scroll still does). The window is left out of the agent's screenshots
+(Windows 10 2004 and later), so the model plans on the app, not on the
+question. Typing one line never asks just because the task says "send"
+(`envoie`): it cannot send by itself, and Return asks on its own. Before
+typing text with a space the client reads the focused element with UI
+Automation and asks only when it is not a text field, since a space would
+press a focused button (capability `typing.focus`). In drive mode the client also opens apps itself for
+`open "Name"`: a Start menu shortcut with that name (never an uninstaller),
+Notepad, Calculator, Paint, File Explorer or Settings (English or French
+names), or an http(s) link in the default browser; never a path or a
+command line (`launch.rs`). So opening Discord needs no Start search, and no
+Return the safety gate must ask about. `open` answers once a new window is in
+front (at most 4 s), so the next screenshot shows the app and the model does
+not open it again. The brain gives drive
+mode only to the client that started it (the owner token), so run
+`freefall-windows` alone, with the provider and key set in its terminal:
+
+```powershell
+$env:GEMINI_API_KEY = "..."
+$env:FREEFALL_PROVIDER = "gemini:gemini-3.1-flash-lite"
+$env:FREEFALL_STT = "gemini:gemini-3.1-flash-lite"   # for --voice
+freefall-windows --voice --mode drive
+```
+
+The drive fixes above are tested with fakes on any OS and, on the Windows
+runner, by `tests/e2e_windows.rs`; reports from real desktops are welcome.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

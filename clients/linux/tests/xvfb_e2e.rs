@@ -235,6 +235,10 @@ fn xvfb_end_to_end() {
             consent: None,
             owner_token: None,
             talk: None,
+            drive_ask: None,
+            confirmer: None,
+            launcher: None,
+            focus: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

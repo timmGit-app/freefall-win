@@ -137,6 +137,12 @@ class WireGate(SafetyGate):
             confirmations=getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
+            typing_past_sending=getattr(session, "platform", None) == "windows",
+            client_checks_typing_focus=(
+                "typing.focus" in getattr(session, "capabilities", ())
+                and session.mode == "drive"
+                and not getattr(session, "local", False)
+            ),
         )
 
         self.held = session.held
@@ -395,10 +401,16 @@ def _cmd_serial(cmd_id) -> int:
 
 
 def recoverable(error, mode):
-    """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    """The planner hint for a client refusal it may recover from, else None.
+    In Drive mode only an `open` that found nothing: it posted no input."""
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if mode == "drive" and code == "open_not_found":
+        return RECOVERY_HINTS[code]
+    if mode not in ("background", "dry-run"):
+        return None
+    return RECOVERY_HINTS.get(code)
 
 
 def client_to_session(at, frame):

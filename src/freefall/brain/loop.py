@@ -109,6 +109,17 @@ BACKGROUND_OPENED = (
     "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
 )
+# Live, an app can take seconds to show its window (Discord updates first),
+# and the next screenshot may not show it yet: a model opened it again turn
+# after turn until the user pressed Esc (Windows drive).
+LIVE_OPENED = (
+    "{line} ran: the app is starting and comes to the front, which can take a few seconds. Do not open it "
+    "again: if it is not on screen yet, write wait 2000 and look again; then carry on with the task, or write "
+    "done if opening it was the task."
+)
+# Lines that are never progress when a turn repeats them, whatever changed
+# on screen meanwhile: the same text typed again, the same app opened again.
+REPEAT_NEVER_PROGRESS = frozenset({"type", "el_type", "open"})
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -210,6 +221,8 @@ class BrainConfig:
     draw_visible: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
+    # The client opens apps and links itself (capability `open`, Windows).
+    can_open: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -729,7 +742,7 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self.cfg.can_open or (self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos")
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -1513,6 +1526,8 @@ class Brain:
                 # model opened the app again and again ("switch to safari"
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
+            elif not self.cfg.dry_run and not self.cfg.guide and res.opened_kind == "app":
+                self.feedback.append(LIVE_OPENED.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1795,6 +1810,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            can_open=self.cfg.can_open,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -2043,6 +2059,11 @@ class Brain:
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if self._turn_verbs & REPEAT_NEVER_PROGRESS:
+            # A full-screen desktop changes every frame (a chat, a clock, the
+            # terminal), so a change proves nothing here: a turn that typed
+            # the same text or opened the same app again ran on until Esc.
+            moved = False
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:

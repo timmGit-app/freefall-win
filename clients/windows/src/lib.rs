@@ -25,6 +25,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod launch;
 pub mod uia;
 pub mod winlist;
 
@@ -33,6 +34,7 @@ pub mod win;
 
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
+use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
@@ -97,6 +99,11 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         ..a.clone()
     };
     let owner_token = ensured.owner_token;
+    // The brain gives drive mode only to the client that started it (it
+    // proves the token). Say so now instead of after the consent question.
+    if a.mode == Mode::Drive && owner_token.is_none() {
+        return Err(DRIVE_NEEDS_OWN_BRAIN.into());
+    }
     // A run without --text only checks the connection: no capture backend,
     // no input hooks; the fake ones stand in and no frame is sent. It still
     // proves the token of the brain this run started.
@@ -119,6 +126,12 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         None => result.map_err(explain),
     }
 }
+
+/// Drive mode with a brain this run did not start (`freefall-brain.cmd` in
+/// another window): the brain refuses it.
+pub const DRIVE_NEEDS_OWN_BRAIN: &str = "drive mode needs the brain this run starts itself: close the \
+other Freefall brain window, set FREEFALL_PROVIDER (and FREEFALL_STT for --voice) and your key in this \
+terminal, then run freefall-windows again";
 
 /// "cannot reach the brain" alone does not say what to do: add how to start
 /// one. Only for a brain this run did not start.
@@ -145,10 +158,27 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         // Push to talk: Right Ctrl from the hooks, WASAPI for the microphone.
+        // A tap listens hands free until the next press.
         talk: a.voice.then(|| freefall_client_core::voice::Talk {
             held: Box::new(win::monitor::talk_held),
             mic: Box::new(win::mic::WinMic::default()),
+            tap: freefall_client_core::voice::TAP,
         }),
+        // Drive: the run asks for "drive" in this terminal first, and every
+        // risky action opens a Oui/Non window that never takes the focus.
+        drive_ask: Some(Box::new(freefall_client_core::consent::ask_terminal)),
+        confirmer: (a.mode == Mode::Drive).then(|| {
+            Box::new(win::confirm::WinConfirm::default()) as Box<dyn freefall_client_core::session::Confirmer>
+        }),
+        // Drive: `open "Discord"` opens a Start menu app (or a web link)
+        // instead of a Start search that ends with an unchecked Return.
+        launcher: (a.mode == Mode::Drive)
+            .then(|| Box::new(win::launch::open) as freefall_client_core::session::Launcher),
+        // Drive: text with a space is typed only into a text field, or once
+        // the user says yes (the brain cannot see the focus on the whole
+        // screen, and asked before every message).
+        focus: (a.mode == Mode::Drive)
+            .then(|| Box::new(win::focus::read) as freefall_client_core::session::FocusReader),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -161,6 +191,10 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         talk: None,
+        drive_ask: None,
+        confirmer: None,
+        launcher: None,
+        focus: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

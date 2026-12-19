@@ -66,17 +66,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
+    // Drive is allowed only by a client that brings the consent question
+    // (RunHooks::drive_ask, asked in run_with_output before anything
+    // connects); without one it is refused there.
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -91,7 +83,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -179,6 +171,17 @@ pub struct RunHooks {
     /// The talk key and microphone for `--voice`. None: this client cannot
     /// record, and `--voice` is refused before anything is shared.
     pub talk: Option<Talk>,
+    /// Asks the user to allow drive mode for this run. None: drive mode is
+    /// refused before anything connects.
+    pub drive_ask: Option<consent::Ask>,
+    /// Asks the user about each risky action. None: every confirmation is
+    /// denied.
+    pub confirmer: Option<Box<dyn crate::session::Confirmer>>,
+    /// Opens apps and links for `open "..."` in drive mode. None: the
+    /// brain is not told it can, and such a line is refused.
+    pub launcher: Option<crate::session::Launcher>,
+    /// Drive: reads the focused element before typing a space.
+    pub focus: Option<crate::session::FocusReader>,
 }
 
 impl RunHooks {
@@ -191,6 +194,10 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             talk: None,
+            drive_ask: None,
+            confirmer: None,
+            launcher: None,
+            focus: None,
         }
     }
 }
@@ -222,7 +229,15 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    // Drive: the user allows it before anything connects or is captured.
+    if a.mode == Mode::Drive {
+        let Some(ask) = hooks.drive_ask.as_mut() else {
+            return Err("drive mode needs a consent question, which this client does not have".into());
+        };
+        consent::drive(ask, &mut output)?;
+    }
     let mut cfg = ClientConfig::new(client_name);
+    cfg.drive_consent = a.mode == Mode::Drive;
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
@@ -249,6 +264,15 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirmer) = hooks.confirmer.take() {
+        c.set_confirmer(confirmer);
+    }
+    if let Some(launcher) = hooks.launcher.take() {
+        c.set_launcher(launcher);
+    }
+    if let Some(focus) = hooks.focus.take() {
+        c.set_focus_reader(focus);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -381,14 +405,37 @@ fn voice_loop<T: Transport>(
         if !(talk.held)() {
             continue;
         }
+        let pressed = Instant::now();
         // A frame of what the user looks at while asking.
         c.capture_once()?;
         talk.mic.start()?;
-        output("listening... (release Right Ctrl to send)".into());
-        let pressed = Instant::now();
+        output(voice::LISTENING_HINT.into());
+        // The tap time counts from here, not from the press: the frame and
+        // the microphone can take longer than a tap (a full-screen grab and
+        // WASAPI start, live on Windows), and a tap released meanwhile was
+        // read as a press of that length and sent nothing.
+        let listening = Instant::now();
         let mut recorded = 0usize;
         let cap = Duration::from_secs(voice::MAX_TALK_SECONDS);
-        while (talk.held)() && pressed.elapsed() < cap {
+        // Held: push to talk, sent at release. Released before listening
+        // started or within the tap time after: hands free, sent at the
+        // next press.
+        let mut hands_free = false;
+        let mut was_held = true;
+        while pressed.elapsed() < cap {
+            let held = (talk.held)();
+            if hands_free {
+                if held && !was_held {
+                    break;
+                }
+            } else if !held {
+                if listening.elapsed() >= talk.tap {
+                    break;
+                }
+                hands_free = true;
+                output(voice::HANDS_FREE_HINT.into());
+            }
+            was_held = held;
             let pcm = talk.mic.read()?;
             recorded += pcm.len();
             c.send_audio(&pcm)?;
@@ -1041,6 +1088,7 @@ mod tests {
         let talk = Talk {
             held: held_for(5),
             mic: Box::new(mic),
+            tap: Duration::ZERO,
         };
         let mut out = Vec::new();
         voice_loop(&mut c, talk, Duration::from_secs(5), &mut |l| out.push(l)).unwrap();
@@ -1065,6 +1113,96 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_listens_hands_free_until_the_next_press_sends() {
+        use crate::protocol::ev;
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let reply = vec![(
+            ev::TASK_UPDATED,
+            json!({"task_id": 1, "state": "done", "title": "allume Discord"}),
+        )];
+        let brain = voice_brain(brain, reply, answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mut mic = voice::FakeMic::tone(0.2);
+        mic.open = false;
+        // Pressed, released at once (a tap), five reads hands free, then
+        // pressed again: that press sends.
+        let mut keys = vec![true, false, false, false, false, false, true].into_iter();
+        let talk = Talk {
+            held: Box::new(move || keys.next().unwrap_or(false)),
+            mic: Box::new(mic),
+            tap: Duration::from_secs(60),
+        };
+        let mut out = Vec::new();
+        voice_loop(&mut c, talk, Duration::from_secs(5), &mut |l| out.push(l)).unwrap();
+        drop(c);
+        let (bytes, _, _, ends) = brain.join().unwrap();
+        assert_eq!(ends, 1, "one request, sent by the second press");
+        assert_eq!(bytes, (voice::BYTES_PER_SECOND as f32 * 0.2) as usize, "all of it");
+        assert!(out.iter().any(|l| l == voice::HANDS_FREE_HINT), "{out:?}");
+        assert!(out.iter().any(|l| l == "heard: allume Discord"), "{out:?}");
+    }
+
+    /// A microphone that takes `delay` to start, like WASAPI after a
+    /// full-screen grab on a real PC.
+    struct SlowStart {
+        inner: voice::FakeMic,
+        delay: Duration,
+    }
+
+    impl voice::Microphone for SlowStart {
+        fn start(&mut self) -> Result<(), String> {
+            std::thread::sleep(self.delay);
+            self.inner.start()
+        }
+        fn read(&mut self) -> Result<Vec<u8>, String> {
+            self.inner.read()
+        }
+        fn stop(&mut self) -> Result<Vec<u8>, String> {
+            self.inner.stop()
+        }
+    }
+
+    #[test]
+    fn a_tap_released_while_the_microphone_starts_is_still_a_tap() {
+        use crate::protocol::ev;
+        use crate::transport::mem_pair;
+        use serde_json::json;
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (transport, brain) = mem_pair();
+        let reply = vec![(
+            ev::TASK_UPDATED,
+            json!({"task_id": 1, "state": "done", "title": "ouvre Discord"}),
+        )];
+        let brain = voice_brain(brain, reply, answered.clone());
+        let mut c = voice_client(transport, answered);
+        let mut inner = voice::FakeMic::tone(0.2);
+        inner.open = false;
+        // Starting takes longer than a tap: the key is already up when
+        // listening begins. Before the fix that read as a 300 ms press, sent
+        // nothing, and the next press started a second request.
+        let mic = SlowStart {
+            inner,
+            delay: Duration::from_millis(300),
+        };
+        let mut keys = vec![true, false, false, false, false, false, true].into_iter();
+        let talk = Talk {
+            held: Box::new(move || keys.next().unwrap_or(false)),
+            mic: Box::new(mic),
+            tap: Duration::from_millis(200),
+        };
+        let mut out = Vec::new();
+        voice_loop(&mut c, talk, Duration::from_secs(5), &mut |l| out.push(l)).unwrap();
+        drop(c);
+        let (bytes, _, _, ends) = brain.join().unwrap();
+        assert!(out.iter().any(|l| l == voice::HANDS_FREE_HINT), "{out:?}");
+        assert_eq!(ends, 1, "one request, sent by the second press");
+        assert_eq!(bytes, (voice::BYTES_PER_SECOND as f32 * 0.2) as usize, "all of it");
+    }
+
+    #[test]
     fn nothing_heard_ends_the_turn_and_waits_for_the_next_press() {
         use crate::protocol::ev;
         use crate::transport::mem_pair;
@@ -1077,6 +1215,7 @@ mod tests {
         let talk = Talk {
             held: held_for(2),
             mic: Box::new(voice::FakeMic::tone(0.05)),
+            tap: Duration::ZERO,
         };
         let mut out = Vec::new();
         voice_loop(&mut c, talk, Duration::from_secs(30), &mut |l| out.push(l)).unwrap();
@@ -1111,14 +1250,52 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn drive_is_asked_before_anything_connects() {
+        // No consent question: refused, and nothing tried to connect (the
+        // brain URL is unreachable on purpose).
+        let a = parse_args(&s(&[
+            "--fake",
+            "--mode",
+            "drive",
+            "--text",
+            "hi",
+            "--brain",
+            "ws://127.0.0.1:9/v1/session",
+        ]))
+        .unwrap();
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(err.contains("consent question"), "{err}");
+        // A "no": refused before connecting.
+        let hooks = RunHooks {
+            drive_ask: Some(Box::new(|_| Some("non\n".into()))),
+            ..RunHooks::fake()
+        };
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(err.contains("not allowed"), "{err}");
+        // "drive": allowed, then the connection is tried.
+        let hooks = RunHooks {
+            drive_ask: Some(Box::new(|_| Some("drive\n".into()))),
+            ..RunHooks::fake()
+        };
+        let mut out = Vec::new();
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap_err();
+        assert!(err.contains("brain") && !err.contains("drive"), "{err}");
+        assert_eq!(out, ["drive: allowed for this run"]);
+    }
+
+    #[test]
+    fn dry_run_is_the_default_and_drive_parses() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(
+            parse_args(&s(&["--mode", "drive"])).unwrap().mode,
+            Mode::Drive,
+            "allowed by the consent question, not here"
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

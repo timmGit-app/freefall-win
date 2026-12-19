@@ -472,6 +472,25 @@ def test_the_same_click_stops_once_the_screen_stops_changing():
     assert not any("exactly the same actions" in c["messages"][1].content for c in provider.calls[:3])
 
 
+def test_typing_the_same_text_again_is_stuck_even_when_the_screen_changes():
+    """Windows drive: a full-screen desktop changes every frame (a chat, a
+    clock, the terminal), so a changed screen proved nothing and a model that
+    typed the same text every turn ran on until the user pressed Esc."""
+    brain, provider, backend, _ = _live('type "bonjour"\n', max_turns=8)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("écris bonjour"))
+    assert result.status == "stuck" and result.turns == 3
+    assert sum(e.kind == "unicode" for e in backend.posted) == 2  # the third copy never ran
+    assert "exactly the same actions as last turn" in provider.calls[2]["messages"][1].content
+
+
+def test_a_turn_that_types_and_clicks_the_same_again_is_stuck_too():
+    brain, provider, backend, _ = _live('click 900 700\ntype "bonjour"\n', max_turns=8)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("écris bonjour"))
+    assert result.status == "stuck" and result.turns == 3 and _clicks(backend) == 2
+
+
 def test_scrolling_that_changes_nothing_is_stuck():
     brain, provider, backend, _ = _live("scroll 640 400 0 500\n")
     result = asyncio.run(brain.run("find the pricing table"))

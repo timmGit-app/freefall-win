@@ -74,7 +74,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky, risky_beyond_sending, without_sending
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -1868,8 +1868,18 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        client_checks_typing_focus: bool = False,
+        typing_past_sending: bool = False,
     ):
         self.fast_path = fast_path
+        # `plain_typing`: set by the server for a Windows client that said
+        # so in session.create, never from the brain's own OS.
+        self.typing_past_sending = typing_past_sending
+        # The client reads the focus itself before typing a space and asks
+        # unless it is a text field (capability `typing.focus`): one plain
+        # typed line with a space no longer asks "the focused element is
+        # unknown" here. Keys (Space, Return) still do.
+        self.client_checks_typing_focus = client_checks_typing_focus
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2054,20 +2064,26 @@ class SafetyGate:
         return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
 
     @staticmethod
-    def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
+    def floor(cmd: Command, under: str = "", targets: Sequence[dict] = (), typing: bool = False) -> str:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
-        button backs out (Cancel, No)."""
-        if under and risky(under):
+        button backs out (Cancel, No).
+
+        `typing` (`plain_typing`): sending words do not count. A chat's
+        composer is named for what its Return does ("Envoyer un message à
+        @Léo" in Discord); typing into it sends nothing, and its Return asks
+        on its own."""
+        is_risky = risky_beyond_sending if typing else risky
+        if under and is_risky(under):
             return f"target is {under}"
         for el in SafetyGate._elements(cmd, targets):
             names = element_names(el)
-            if any(risky(n) for n in names):
+            if any(is_risky(n) for n in names):
                 return f"target is {element_describe(el)}"
             dialog = element_dialog(el)
-            if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
+            if dialog and is_risky(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
         return ""
 
@@ -2099,8 +2115,31 @@ class SafetyGate:
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
+    def plain_typing(self, cmd: Command, held: Iterable[str] = ()) -> bool:
+        """One plain line typed by a Windows client (`typing_past_sending`)
+        with no key or button held: it cannot send, delete or pay by itself
+        (Return, a send shortcut or a button press does, each checked on its
+        own), so its check reads past sending words (`risky_beyond_sending`).
+        Asked live on Windows: a send task asked before every word typed and
+        again before Return, where one question, at the send, was enough.
+        Credential, payment and deletion words still ask; a space with no
+        named focus still asks unless the client checks it."""
+        return (
+            self.typing_past_sending
+            and cmd.verb in TEXT_VERBS
+            and plain_line(cmd.args["text"])
+            and not self.held_keys(held)
+            and not self.mouse_held(held)
+        )
+
     async def risk(
-        self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
+        self,
+        cmd: Command,
+        frame: Frame | None,
+        context: str,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        typing: bool = False,
     ) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
         # The element's role and name come from the target app: their own
@@ -2111,6 +2150,15 @@ class SafetyGate:
         text = f"{action}\n{context}".strip()
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
+        if typing:
+            # `plain_typing`: the offline check alone, past sending words. A
+            # decider that sees the task "envoie bonjour à Léo" scores the
+            # typing of "bonjour" as part of a send, and that is what Return
+            # asks about.
+            answers = await self.fallback.decide([question], text=without_sending(action if what else text))
+            a = risk_answer(answers, question.name)
+            score = normalized_score(a, self.levels) if a is not None else None
+            return score, (time.perf_counter() - t0) * 1000, "local (plain typing)"
         answers = None
         backend = ""
         if self.decider is not None:
@@ -2194,9 +2242,17 @@ class SafetyGate:
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
-            score, ms, backend = await self.risk(cmd, frame, context, under, targets)
-            floor = self.floor(cmd, under, targets)
-            if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
+            typing = self.plain_typing(cmd, held)
+            score, ms, backend = await self.risk(cmd, frame, context, under, targets, typing)
+            floor = self.floor(cmd, under, targets, typing)
+            if (
+                not floor
+                and presses_focus(cmd)
+                and not command_element(cmd)
+                and not targets
+                and not under
+                and not (typing and self.client_checks_typing_focus)
+            ):
                 floor = "the focused element is unknown"
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the

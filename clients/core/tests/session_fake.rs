@@ -10,6 +10,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::session::{FocusRead, TYPING_FOCUS};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -1041,4 +1042,324 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+/// A confirmation box that answers after `polls` looks (None: never).
+struct ScriptedConfirm {
+    answer: Option<bool>,
+    polls: usize,
+    log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl freefall_client_core::session::Confirmer for ScriptedConfirm {
+    fn open(&mut self, summary: &str) -> Result<(), String> {
+        self.log.borrow_mut().push(format!("open {summary}"));
+        Ok(())
+    }
+    fn poll(&mut self) -> Option<bool> {
+        if self.polls > 0 {
+            self.polls -= 1;
+            return None;
+        }
+        self.answer
+    }
+    fn close(&mut self) {
+        self.log.borrow_mut().push("close".into());
+    }
+}
+
+#[test]
+fn a_confirmation_asks_the_user_and_keeps_what_the_brain_said_meanwhile() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: Some(true),
+        polls: 3,
+        log: log.clone(),
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    // Said while the box waits: kept, and handed out after the answer.
+    brain.say("say", json!({"text": "en attente"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert_eq!(*log.borrow(), ["open press return (send)", "close"]);
+    assert!(c.said.is_empty(), "not read yet");
+    c.pump(T).unwrap();
+    assert_eq!(c.said, ["en attente"]);
+}
+
+#[test]
+fn esc_twice_while_a_confirmation_waits_says_no() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: None,
+        polls: 0,
+        log: log.clone(),
+    }));
+    let mut polls = 0;
+    c.set_user_monitor(Box::new(move || {
+        polls += 1;
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        // A click first: it answers the box and never takes over.
+        match polls {
+            1 => vec![UserEvent {
+                kind: UserEventKind::MouseDown,
+                tag: 0,
+                t: 0.5,
+            }],
+            3 => vec![esc(1.0), esc(1.2)],
+            _ => vec![],
+        }
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "summary": "delete file", "countdown_s": 60}),
+    );
+    let started = Instant::now();
+    c.pump(T).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "Esc twice ends the wait at once"
+    );
+    // The stop is reported first, then the answer: no.
+    let mut replies = Vec::new();
+    while let Some(Incoming::Text(t)) = brain.0.recv(Duration::from_millis(50)).unwrap() {
+        let v: Value = serde_json::from_str(&t).unwrap();
+        replies.push((v["type"].as_str().unwrap().to_string(), v["data"].clone()));
+    }
+    assert!(
+        replies.contains(&("confirm.reply".into(), json!({"confirm_id": "k2", "approved": false}))),
+        "{replies:?}"
+    );
+    assert!(c.stopped());
+    assert_eq!(log.borrow().last().map(String::as_str), Some("close"));
+}
+
+#[test]
+fn the_answering_click_and_the_hand_moving_away_never_stop_the_confirmed_action() {
+    // Seen live on Windows: "yes" clicked, the pointer moved away, and the
+    // action it approved stopped as "interrupted by the user".
+    let (mut c, mut brain, h) = drive_session();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: Some(true),
+        polls: 0,
+        log: log.clone(),
+    }));
+    let mv = |t| UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t,
+    };
+    c.set_user_monitor(monitor(vec![
+        // Read right after the answer: the click that gave it.
+        vec![CLICK],
+        // Before c1: the hand moving away, fast enough to be a takeover.
+        vec![mv(1.10), mv(1.15), mv(1.20), mv(1.25)],
+        vec![],
+        // Before c3: a click still takes over at once.
+        vec![CLICK],
+    ]));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k3", "cmd_id": "c1", "summary": "press return", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k3", "approved": true})
+    );
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "press return"), cmd("c2", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    let results = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(results.iter().all(|r| r["ok"] == json!(true)), "{results:?}");
+    let keys: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(keys.len(), 4, "{keys:?}"); // down and up for each key
+    brain.say("computer.commands", json!({"cmds": [cmd("c3", "press b")]}));
+    c.pump(T).unwrap();
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(nack["cmd_ids"], json!(["c3"]));
+}
+
+#[test]
+fn drive_opens_apps_with_the_launcher_and_says_it_can() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    c.set_launcher(Box::new(move |name: &str| {
+        seen.borrow_mut().push(name.to_string());
+        if name == "Discord" {
+            Ok(("app".to_string(), "Discord".to_string()))
+        } else {
+            Err(format!("open_not_found: no app named \"{name}\" in the Start menu"))
+        }
+    }));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(
+        create["capabilities"].as_array().unwrap().contains(&json!("open")),
+        "{create}"
+    );
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "open \"Discord\""), cmd("c2", "open \"Nope\"")]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["open"], json!("app"));
+    assert_eq!(r[0]["observed"]["opened_app"], json!("Discord"));
+    assert!(r[1]["error"].as_str().unwrap().starts_with("open_not_found:"), "{r:?}");
+    assert_eq!(*asked.borrow(), ["Discord", "Nope"]);
+}
+
+#[test]
+fn without_a_launcher_open_is_refused_and_not_offered() {
+    let (mut c, mut brain, _) = drive_session();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "open \"Discord\"")]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert!(r[0]["error"].as_str().unwrap().contains("cannot open apps"), "{r:?}");
+}
+
+/// What each focus read and question did, in order.
+type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+/// A drive session whose client checks the focus before typing a space:
+/// `focus` answers every read, `answer` every question. Also returns the
+/// session.create it sent.
+fn typing_session(focus: FocusRead, answer: bool) -> (Client<MemTransport>, Brain, FakeHandles, Log, Value) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    c.set_confirmer(Box::new(ScriptedConfirm {
+        answer: Some(answer),
+        polls: 0,
+        log: log.clone(),
+    }));
+    let reads = log.clone();
+    c.set_focus_reader(Box::new(move || {
+        reads.borrow_mut().push("read".into());
+        focus.clone()
+    }));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    (c, brain, handles, log, create)
+}
+
+fn typed(h: &FakeHandles) -> usize {
+    h.posted
+        .borrow()
+        .iter()
+        .filter(|(_, e)| e.to_string().contains("unicode"))
+        .count()
+}
+
+#[test]
+fn a_space_typed_into_a_text_field_goes_out_without_a_question() {
+    let (mut c, mut brain, h, log, create) = typing_session(FocusRead::Text, false);
+    assert!(
+        create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(TYPING_FOCUS)),
+        "{create}"
+    );
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour toi\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(typed(&h) > 0);
+    assert_eq!(*log.borrow(), ["read"], "read once, never asked");
+}
+
+#[test]
+fn a_space_typed_onto_a_button_asks_and_a_no_types_nothing() {
+    let (mut c, mut brain, h, log, _) = typing_session(FocusRead::Other("button \"Supprimer\"".into()), false);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour toi\"")]));
+    assert_eq!(r[0]["ok"], json!(false), "{r:?}");
+    assert!(r[0]["error"].as_str().unwrap().starts_with("declined"), "{r:?}");
+    assert_eq!(typed(&h), 0);
+    let log = log.borrow();
+    assert!(
+        log.iter()
+            .any(|l| l == "open type \"bonjour toi\" (the focused element is button \"Supprimer\")"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn an_unknown_focus_asks_and_a_yes_types() {
+    let (mut c, mut brain, h, log, _) = typing_session(FocusRead::Unknown, true);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour toi\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(typed(&h) > 0);
+    assert!(
+        log.borrow()
+            .iter()
+            .any(|l| l.contains("the focused element is unknown")),
+        "{:?}",
+        log.borrow()
+    );
+}
+
+#[test]
+fn one_word_never_reads_the_focus() {
+    let (mut c, mut brain, _, log, _) = typing_session(FocusRead::Unknown, false);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"bonjour\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+}
+
+#[test]
+fn without_a_focus_reader_the_brain_keeps_the_question() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    // A reader but nobody to ask: the client cannot check, so it never says it does.
+    c.set_focus_reader(Box::new(|| FocusRead::Text));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(
+        !create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(TYPING_FOCUS)),
+        "{create}"
+    );
 }

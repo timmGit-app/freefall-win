@@ -6,6 +6,7 @@
 use freefall_client_core::backend::AxAction;
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use freefall_client_core::session::FocusRead;
 
 /// UIA_*ControlTypeId values.
 pub mod control {
@@ -49,6 +50,27 @@ pub fn role(control_type: i32) -> &'static str {
         WINDOW => "window",
         _ => "group",
     }
+}
+
+/// The focused element before typing a space (drive mode): a text field
+/// (Edit: a chat composer, a search box, an address bar) takes the space as
+/// text. Anything else is described for the question, since a space presses
+/// a focused button or picks from a combo box (a select-style one picks an
+/// option, such as Delete, from one typed letter). A Document asks too: a
+/// browser that had accessibility off can report its whole page while a
+/// button in it has the focus. The name is app text: clipped, never a value.
+pub fn focus_read(control_type: i32, name: &str) -> FocusRead {
+    if control_type == control::EDIT {
+        return FocusRead::Text;
+    }
+    let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+    let name = name.trim();
+    let role = role(control_type);
+    FocusRead::Other(if name.is_empty() {
+        role.to_string()
+    } else {
+        format!("{role} \"{name}\"")
+    })
 }
 
 /// UIA_*PropertyId values the backend's one cache request holds. The value
@@ -311,6 +333,26 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_space_is_text_in_a_text_field_and_asks_anywhere_else() {
+        use freefall_client_core::session::FocusRead;
+        assert_eq!(
+            focus_read(control::EDIT, "Envoyer un message à @seetlord"),
+            FocusRead::Text
+        );
+        assert_eq!(focus_read(control::DOCUMENT, ""), FocusRead::Other("document".into()));
+        assert_eq!(
+            focus_read(control::BUTTON, "Supprimer"),
+            FocusRead::Other("button \"Supprimer\"".into())
+        );
+        assert_eq!(focus_read(control::COMBO_BOX, ""), FocusRead::Other("combobox".into()));
+        let long = "x".repeat(200);
+        let FocusRead::Other(what) = focus_read(control::BUTTON, &format!("{long}\n")) else {
+            panic!("a button is not text")
+        };
+        assert!(what.chars().count() < 80 && !what.contains('\n'));
+    }
+
     use super::*;
     use freefall_client_core::privacy::element_table;
 
